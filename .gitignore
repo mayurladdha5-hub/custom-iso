@@ -1,0 +1,21 @@
+# Original Ubuntu ISO
+iso_build/24-noble/iso/*.iso
+
+# Generated ISO files
+output/*.iso
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Virtual environments
+.venv/
+venv/
+
+# Temporary build files
+*.tmp
+*.log
+
+# Temporary workspaces
+workspace/
+temp/

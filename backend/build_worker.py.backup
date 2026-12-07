@@ -1,0 +1,82 @@
+from pathlib import Path
+from threading import Event
+
+from PyQt6.QtCore import QThread, pyqtSignal
+
+from backend.config_manager import BuildConfig
+from backend.iso_builder import IsoBuilder
+
+
+class BuildCancelled(Exception):
+    """Raised when cancellation is requested at a safe checkpoint."""
+
+
+class BuildWorker(QThread):
+    """Runs the custom ISO build outside the GUI thread."""
+
+    progress_updated = pyqtSignal(int, str)
+    build_succeeded = pyqtSignal(str)
+    build_failed = pyqtSignal(str)
+    build_cancelled = pyqtSignal(str)
+
+    def __init__(
+        self,
+        source_iso,
+        truwipe_build,
+        output_iso,
+        parent=None,
+    ):
+        super().__init__(parent)
+
+        self.config = BuildConfig(
+            source_iso=Path(source_iso),
+            truwipe_build=Path(truwipe_build),
+            output_iso=Path(output_iso),
+        )
+
+        self._cancel_event = Event()
+        self.output_path = None
+        self.error_message = None
+
+    def request_cancel(self):
+        """Request safe cancellation; never terminate the thread."""
+        self._cancel_event.set()
+
+    @property
+    def cancellation_requested(self):
+        return self._cancel_event.is_set()
+
+    def report_progress(self, value, message):
+        """Progress callback passed to IsoBuilder."""
+
+        if self.cancellation_requested:
+            raise BuildCancelled(
+                "Cancellation requested. Build stopped at a safe checkpoint."
+            )
+
+        self.progress_updated.emit(int(value), str(message))
+
+    def run(self):
+        try:
+            if self.cancellation_requested:
+                raise BuildCancelled("Build cancelled before starting.")
+
+            builder = IsoBuilder(
+                config=self.config,
+                progress_callback=self.report_progress,
+            )
+
+            result = builder.build()
+
+            # Once build() returns, the ISO has been created.
+            # Report success rather than incorrectly reporting cancellation.
+            self.output_path = Path(result).resolve()
+            self.build_succeeded.emit(str(self.output_path))
+
+        except BuildCancelled as error:
+            self.error_message = str(error)
+            self.build_cancelled.emit(self.error_message)
+
+        except Exception as error:
+            self.error_message = str(error)
+            self.build_failed.emit(self.error_message)
