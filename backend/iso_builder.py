@@ -15,9 +15,9 @@ from backend.builder.common_functions import (
 )
 
 from backend.builder.extract_mount import ExtractMountBuilder
-from backend.builder.chroot_debloat import ChrootDebloatBuilder
 from backend.builder.xorg_nuitka import XorgNuitkaBuilder
 from backend.builder.kiosk_autostart import KioskAutostartBuilder
+from backend.builder.chroot_debloat import ChrootDebloatBuilder
 from backend.builder.recompress_iso import RecompressIsoBuilder
 
 
@@ -27,10 +27,9 @@ class IsoBuilder:
 
     Execution order:
         1. Extract and merge Ubuntu filesystem.
-        2. Remove unwanted Ubuntu packages.
-        3. Integrate Xorg and TruWipe.
-        4. Configure kiosk environment.
-        5. Recompress and generate final bootable ISO.
+        2. Integrate Xorg and TruWipe without removing Ubuntu packages.
+        3. Configure kiosk environment.
+        4. Recompress and generate final bootable ISO.
 
     This class performs a real build only when build() is called.
     """
@@ -49,6 +48,8 @@ class IsoBuilder:
         self.phase1_builder = None
 
         self.output_iso = Path(config.output_iso)
+        self.recovery_username = None
+        self.recovery_password = None
         self._last_progress = 0
 
     # ---------------------------------------------------------
@@ -228,29 +229,39 @@ class IsoBuilder:
         try:
             self.mount_chroot_filesystems()
 
-            # Phase 2
-            self.report_progress(
-                20,
-                "Starting Phase 2: Ubuntu package cleanup...",
-            )
+            if getattr(self.config, "aggressive_debloat", False):
+                if not getattr(self.config, "approve_debloat", False):
+                    raise BuildError(
+                        "Aggressive de-bloating requires an explicit approval flag."
+                    )
 
-            phase2 = ChrootDebloatBuilder(
-                self.config,
-                logger=self.logger,
-                progress_callback=self.phase_progress(20, 15),
-            )
+                self.report_progress(20, "Starting Stage B controlled package review...")
+                phase2 = ChrootDebloatBuilder(
+                    self.config,
+                    logger=self.logger,
+                    progress_callback=self.phase_progress(20, 15),
+                )
+                plan_path, packages = phase2.generate_removal_plan()
+                self.log(
+                    f"Approved removal candidates: {len(packages)}; plan={plan_path}"
+                )
+                phase2.build()
 
-            result = phase2.build()
+                self.report_progress(
+                    35,
+                    "Controlled package removal completed.",
+                )
+            else:
+                self.report_progress(
+                    20,
+                    "Retaining the original Ubuntu package set (baseline build).",
+                )
 
-            if result is False:
-                raise BuildError("Phase 2 failed.")
+                self.report_progress(
+                    35,
+                    "Ubuntu package removal skipped.",
+                )
 
-            self.report_progress(
-                35,
-                "Phase 2 completed successfully.",
-            )
-
-            # Phase 3
             self.report_progress(
                 35,
                 "Starting Phase 3: Xorg and TruWipe integration...",
@@ -272,7 +283,6 @@ class IsoBuilder:
                 "Phase 3 completed successfully.",
             )
 
-            # Phase 4
             self.report_progress(
                 55,
                 "Starting Phase 4: Kiosk configuration...",
@@ -288,6 +298,9 @@ class IsoBuilder:
 
             if result is False:
                 raise BuildError("Phase 4 failed.")
+
+            self.recovery_username = phase4.recovery_username
+            self.recovery_password = phase4.recovery_password
 
             self.report_progress(
                 70,

@@ -14,6 +14,7 @@ from backend.builder.common_functions import (
     require_commands,
     run_command,
 )
+from backend.builder.kiosk_autostart import RECOVERY_USER
 
 
 class RecompressIsoBuilder:
@@ -29,7 +30,11 @@ class RecompressIsoBuilder:
         "chroot",
         "mksquashfs",
         "unsquashfs",
+        "unmkinitramfs",
         "xorriso",
+        "grub-script-check",
+        "grub-fstest",
+        "fsck.fat",
         "du",
     ]
 
@@ -82,6 +87,8 @@ class RecompressIsoBuilder:
         self.version = version
 
         self.staging_dir = None
+        self.primary_casper_layer = None
+        self.casper_layer_paths = []
 
     # ---------------------------------------------------------
     # Logging and progress
@@ -506,7 +513,7 @@ class RecompressIsoBuilder:
     def copy_iso_boot_files(self):
         self.progress(
             76,
-            "Preserving complete Ubuntu ISO tree..."
+            "Staging Ubuntu boot files and Casper filesystem layers..."
         )
 
         if not self.iso_extract.is_dir():
@@ -514,25 +521,47 @@ class RecompressIsoBuilder:
                 "Original ISO extraction directory is missing."
             )
 
-        shutil.copytree(
-            self.iso_extract,
-            self.staging_dir,
-            symlinks=True,
-            dirs_exist_ok=True,
-        )
-
         source_casper = self.iso_extract / "casper"
         casper = self.staging_dir / "casper"
+        casper.mkdir(parents=True, exist_ok=True)
 
-        if not source_casper.is_dir() or not casper.is_dir():
+        if not source_casper.is_dir():
             raise BuildError(
                 "Original ISO extraction is missing its casper directory."
             )
+
+        source_initrd = source_casper / "initrd"
+        self.primary_casper_layer, self.casper_layer_paths = (
+            self.read_casper_layer_paths(source_initrd)
+        )
 
         for name in ("vmlinuz", "initrd", "install-sources.yaml"):
             source = source_casper / name
             if source.is_file():
                 shutil.copy2(source, casper / name)
+
+        for layer_path in self.casper_layer_paths:
+            if layer_path == self.primary_casper_layer:
+                continue
+
+            destination = self.staging_dir / layer_path
+            destination.parent.mkdir(parents=True, exist_ok=True)
+
+            if destination.exists():
+                raise BuildError(
+                    "Refusing to overwrite an existing staged Casper parent layer: "
+                    f"{destination}"
+                )
+
+        for name in ("boot", "EFI", "isolinux", ".disk"):
+            source = self.iso_extract / name
+            if source.is_dir():
+                shutil.copytree(
+                    source,
+                    self.staging_dir / name,
+                    symlinks=True,
+                    dirs_exist_ok=True,
+                )
 
         if not (casper / "vmlinuz").is_file() or not (casper / "initrd").is_file():
             raise BuildError("Original kernel or initrd is missing.")
@@ -540,23 +569,144 @@ class RecompressIsoBuilder:
         required_paths = [
             self.staging_dir / "boot/grub/i386-pc/eltorito.img",
             self.staging_dir / "EFI/boot/bootx64.efi",
-            self.staging_dir / "pool",
-            self.staging_dir / "dists",
-            casper / "minimal.squashfs",
-            casper / "minimal.standard.squashfs",
-            casper / "minimal.standard.live.squashfs",
         ]
 
         missing = [str(path) for path in required_paths if not path.exists()]
         if missing:
             raise BuildError(
-                "Complete source ISO preservation check failed. Missing: "
+                "Required source ISO boot metadata is missing: "
                 + ", ".join(missing)
             )
 
         self.log(
-            "Complete original ISO tree preserved, including pool, dists, EFI, boot and Casper layers."
+            "Original BIOS/UEFI boot files and all referenced Casper parent layers are staged."
         )
+
+    def read_casper_layer_paths(self, initrd):
+        """Read Casper's configured top layer and its dot-separated parents."""
+
+        initrd = Path(initrd)
+        if not initrd.is_file():
+            raise BuildError(f"Original Casper initrd is missing: {initrd}")
+
+        with tempfile.TemporaryDirectory(
+            prefix=".initrd-layers-",
+            dir=self.build_output,
+        ) as unpacked_dir:
+            run_command(
+                ["unmkinitramfs", str(initrd), unpacked_dir],
+                logger=self.logger,
+            )
+
+            config_files = [
+                path
+                for path in Path(unpacked_dir).rglob("*.conf")
+                if "conf" in path.parts and "conf.d" in path.parts
+            ]
+            default_configs = [
+                path for path in config_files
+                if path.name == "default-layer.conf"
+            ]
+            if not default_configs:
+                raise BuildError(
+                    "The Casper initrd does not contain default-layer.conf."
+                )
+
+            configured_paths = []
+            for config_file in config_files:
+                try:
+                    lines = config_file.read_text(
+                        encoding="utf-8",
+                        errors="strict",
+                    ).splitlines()
+                except (OSError, UnicodeError) as error:
+                    raise BuildError(
+                        f"Cannot read Casper layer configuration "
+                        f"{config_file}: {error}"
+                    ) from error
+
+                for line in lines:
+                    match = re.match(
+                        r"^\s*LAYERFS_PATH\s*=\s*(.*?)\s*$",
+                        line,
+                    )
+                    if not match:
+                        continue
+
+                    value = match.group(1).strip().strip("\"'")
+                    if not value:
+                        continue
+
+                    path = Path(value)
+                    if path.is_absolute():
+                        if path.parts[1:2] != ("casper",):
+                            raise BuildError(
+                                "Unsupported absolute Casper layer path: "
+                                f"{value}"
+                            )
+                        relative_path = path.relative_to("/")
+                    elif path.parts[:1] == ("casper",):
+                        relative_path = path
+                    else:
+                        relative_path = Path("casper") / path
+
+                    if (
+                        ".." in relative_path.parts
+                        or relative_path.parts[:1] != ("casper",)
+                        or relative_path.suffix != ".squashfs"
+                    ):
+                        raise BuildError(
+                            f"Unsupported Casper layer path: {value}"
+                        )
+
+                    configured_paths.append(relative_path.as_posix())
+
+            if not configured_paths:
+                raise BuildError(
+                    "The Casper initrd does not configure a SquashFS layer."
+                )
+
+            primary_config = None
+            for config_file in default_configs:
+                for line in config_file.read_text(
+                    encoding="utf-8"
+                ).splitlines():
+                    match = re.match(
+                        r"^\s*LAYERFS_PATH\s*=\s*(.*?)\s*$",
+                        line,
+                    )
+                    if match and match.group(1).strip():
+                        primary_config = (
+                            match.group(1).strip().strip("\"'")
+                        )
+                        break
+                if primary_config:
+                    break
+
+            if primary_config is None:
+                raise BuildError(
+                    "default-layer.conf does not specify LAYERFS_PATH."
+                )
+
+            primary_path = Path(primary_config)
+            if primary_path.is_absolute():
+                primary_path = primary_path.relative_to("/")
+            elif primary_path.parts[:1] != ("casper",):
+                primary_path = Path("casper") / primary_path
+            primary_layer = primary_path.as_posix()
+
+            required_paths = []
+            for configured_path in configured_paths:
+                layer = Path(configured_path)
+                required_paths.append(layer.as_posix())
+                stem = layer.name.removesuffix(layer.suffix)
+                while "." in stem:
+                    stem = stem.rsplit(".", 1)[0]
+                    required_paths.append(
+                        (layer.parent / f"{stem}{layer.suffix}").as_posix()
+                    )
+
+        return primary_layer, list(dict.fromkeys(required_paths))
 
     def write_grub_configuration(self):
         version = self.load_version()
@@ -576,6 +726,12 @@ class RecompressIsoBuilder:
             f'menuentry "TruWipe v{version}" {{\n'
             "    set gfxpayload=keep\n"
             "    linux /casper/vmlinuz --- quiet splash\n"
+            "    initrd /casper/initrd\n"
+            "}\n"
+            "\n"
+            'menuentry "TruWipe diagnostic (text console)" {\n'
+            "    set gfxpayload=text\n"
+            "    linux /casper/vmlinuz systemd.unit=multi-user.target truwipe.recovery=1 ---\n"
             "    initrd /casper/initrd\n"
             "}\n"
             "\n"
@@ -632,22 +788,511 @@ class RecompressIsoBuilder:
                 f"SquashFS image is empty: {image}"
             )
 
-        result = run_command(
-            ["unsquashfs", "-l", str(image)],
-            logger=self.logger,
-            check=False,
-        )
-
-        if result.returncode != 0:
-            raise BuildError(
-                f"SquashFS archive verification failed: {image}"
+        with tempfile.TemporaryDirectory(
+            prefix=".squashfs-integrity-",
+            dir=self.build_output,
+        ) as test_dir:
+            extracted = Path(test_dir) / "root"
+            run_command(
+                [
+                    "unsquashfs",
+                    "-quiet",
+                    "-no-progress",
+                    "-dest",
+                    str(extracted),
+                    str(image),
+                ],
+                logger=self.logger,
             )
 
         self.log(
-            f"SquashFS archive verification passed: {image.name}"
+            f"SquashFS full extraction integrity test passed: {image.name}"
         )
 
         return True
+
+    def verify_empty_squashfs(self, image):
+        """Verify a SquashFS parent contains no files or directories."""
+
+        with tempfile.TemporaryDirectory(
+            prefix=".empty-squashfs-integrity-",
+            dir=self.build_output,
+        ) as test_dir:
+            extracted = Path(test_dir) / "root"
+            run_command(
+                [
+                    "unsquashfs",
+                    "-quiet",
+                    "-no-progress",
+                    "-dest",
+                    str(extracted),
+                    str(image),
+                ],
+                logger=self.logger,
+            )
+            if not extracted.is_dir() or any(extracted.iterdir()):
+                raise BuildError(
+                    f"Casper parent SquashFS is not empty: {image}"
+                )
+
+        return True
+
+    def verify_casper_layers(self):
+        """Verify every initrd-referenced layer is present and readable."""
+
+        initrd = self.staging_dir / "casper/initrd"
+        primary_layer, layer_paths = self.read_casper_layer_paths(initrd)
+        if primary_layer != self.primary_casper_layer:
+            raise BuildError(
+                "The staged Casper initrd layer configuration changed."
+            )
+
+        for relative_path in layer_paths:
+            layer = self.staging_dir / relative_path
+            if not layer.is_file():
+                raise BuildError(
+                    "A Casper initrd layer reference has no corresponding "
+                    f"file in the ISO: {relative_path}"
+                )
+            self.verify_squashfs(layer)
+            if relative_path != primary_layer:
+                self.verify_empty_squashfs(layer)
+
+        self.log(
+            f"All {len(layer_paths)} referenced Casper layers are present, "
+            "valid SquashFS files, and parent layers are valid empty Casper layers."
+        )
+
+    def verify_truwipe_payload(self):
+        """Ensure the complete selected TruWipe build was copied unchanged."""
+
+        source = Path(self.config.truwipe_build)
+        destination = self.chroot_dir / "opt/.phoenix/TruWipe"
+        if not source.is_dir() or not destination.is_dir():
+            raise BuildError(
+                "The selected TruWipe build or its staged copy is missing."
+            )
+
+        def tree_hashes(root):
+            entries = {}
+            for path in sorted(root.rglob("*")):
+                relative = path.relative_to(root).as_posix()
+                if path.is_symlink():
+                    entries[relative] = ("symlink", os.readlink(path))
+                elif path.is_dir():
+                    entries[relative] = ("directory",)
+                elif path.is_file():
+                    digest = hashlib.sha256()
+                    with path.open("rb") as file_handle:
+                        for chunk in iter(
+                            lambda: file_handle.read(4 * 1024 * 1024),
+                            b"",
+                        ):
+                            digest.update(chunk)
+                    entries[relative] = ("file", digest.digest())
+                else:
+                    raise BuildError(
+                        f"Unsupported TruWipe payload entry: {path}"
+                    )
+            return entries
+
+        if tree_hashes(source) != tree_hashes(destination):
+            raise BuildError(
+                "The staged TruWipe payload does not exactly match the "
+                "selected build folder."
+            )
+
+        executable = destination / "TruWipe"
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            raise BuildError(
+                "The staged TruWipe executable is missing or not executable."
+            )
+
+        self.log(
+            "Complete TruWipe payload file hashes, symlinks, directories and executable permission verified."
+        )
+
+    def verify_kiosk_startup(self):
+        """Check systemd, Xorg, Openbox and TruWipe startup integration."""
+
+        required_files = (
+            "etc/systemd/system/kiosk.service",
+            "etc/systemd/system/display-manager.service",
+            "etc/systemd/system/gdm3.service",
+            "etc/systemd/system/getty@tty1.service.d/truwipe-recovery.conf",
+            "home/kiosk/.xinitrc",
+            "home/kiosk/.config/openbox/autostart",
+            "home/truwipe-recovery",
+            "usr/bin/xterm",
+            "sbin/agetty",
+            "opt/.phoenix/TruWipe/PySide6/qt-plugins/platforms/libqxcb.so",
+            "usr/bin/startx",
+            "usr/bin/Xorg",
+            "usr/bin/openbox",
+            "usr/bin/openbox-session",
+            "usr/bin/xrandr",
+            "usr/bin/xset",
+            "opt/.phoenix/TruWipe/TruWipe",
+            "etc/X11/xorg.conf.d/99-kiosk-lockdown.conf",
+            "etc/X11/xorg.conf.d/40-touchpad-scroll.conf",
+        )
+        missing = [
+            path for path in required_files
+            if not (self.chroot_dir / path).exists()
+        ]
+        if missing:
+            raise BuildError(
+                "Kiosk or graphical startup files are missing: "
+                + ", ".join(missing)
+            )
+
+        display_manager = (
+            self.chroot_dir / "etc/systemd/system/display-manager.service"
+        )
+        if (
+            not display_manager.is_symlink()
+            or os.readlink(display_manager) != "/dev/null"
+        ):
+            raise BuildError(
+                "The display-manager alias is not masked."
+            )
+        gdm_service = self.chroot_dir / "etc/systemd/system/gdm3.service"
+        if (
+            not gdm_service.is_symlink()
+            or os.readlink(gdm_service) != "/dev/null"
+        ):
+            raise BuildError(
+                "The direct GDM service is not masked and may start another X server."
+            )
+
+        getty_unit = self.chroot_dir / "etc/systemd/system/getty@tty1.service"
+        if getty_unit.is_symlink() and os.readlink(getty_unit) == "/dev/null":
+            raise BuildError(
+                "tty1 remains masked, so the diagnostic recovery getty cannot start."
+            )
+        for number in range(2, 7):
+            getty_mask = (
+                self.chroot_dir
+                / f"etc/systemd/system/getty@tty{number}.service"
+            )
+            if (
+                not getty_mask.is_symlink()
+                or os.readlink(getty_mask) != "/dev/null"
+            ):
+                raise BuildError(
+                    f"tty{number} must remain unavailable outside recovery mode."
+                )
+
+        enabled_service = (
+            self.chroot_dir
+            / "etc/systemd/system/multi-user.target.wants/kiosk.service"
+        )
+        if (
+            not enabled_service.is_symlink()
+            or os.readlink(enabled_service)
+            != "/etc/systemd/system/kiosk.service"
+        ):
+            raise BuildError(
+                "The TruWipe kiosk.service is not enabled for multi-user.target."
+            )
+
+        service = (
+            self.chroot_dir / "etc/systemd/system/kiosk.service"
+        ).read_text(encoding="utf-8")
+        autostart = (
+            self.chroot_dir / "home/kiosk/.config/openbox/autostart"
+        ).read_text(encoding="utf-8")
+        passwd = (self.chroot_dir / "etc/passwd").read_text(
+            encoding="utf-8",
+            errors="replace",
+        )
+        if (
+            not any(line.startswith("kiosk:") for line in passwd.splitlines())
+            or "ExecStart=/usr/bin/startx" not in service
+            or "WantedBy=multi-user.target" not in service
+            or "WorkingDirectory=/home/kiosk" not in service
+            or "Environment=HOME=/home/kiosk" not in service
+            or "Restart=on-failure" not in service
+            or "Restart=always" in service
+            or "StartLimitBurst=3" not in service
+            or "RestartSec=10" not in service
+            or "ConditionKernelCommandLine=!truwipe.recovery" not in service
+            or "After=systemd-user-sessions.service getty@tty1.service"
+            not in service
+            or "Conflicts=getty@tty1.service" not in service
+            or "StartLimitIntervalSec=300" not in service
+            or "QT_AUTO_SCREEN_SCALE_FACTOR=0" not in service
+            or "-logfile /home/kiosk/Xorg.0.log" not in service
+            or "ExecStartPre=" not in service
+            or "ExecStopPost=" not in service
+            or "cd /opt/.phoenix/TruWipe" not in autostart
+            or 'APP_LOG=/home/kiosk/truwipe.log' not in autostart
+            or './TruWipe >>"$APP_LOG" 2>&1' not in autostart
+            or "openbox --exit" in autostart
+            or "TruWipe exit" not in autostart
+            or "QT_DEBUG_PLUGINS=1" not in autostart
+            or "exec openbox-session" not in (
+                self.chroot_dir / "home/kiosk/.xinitrc"
+            ).read_text(encoding="utf-8")
+        ):
+            raise BuildError(
+                "The systemd-to-Xorg-to-TruWipe automatic startup chain "
+                "or its kiosk account, environment, working directory, Xorg "
+                "configuration or application log collection is incomplete."
+            )
+
+        self.log(
+            "Automatic kiosk startup chain and graphical runtime files verified."
+        )
+
+        grub = (self.staging_dir / "boot/grub/grub.cfg").read_text(
+            encoding="utf-8"
+        )
+        recovery_getty = (
+            self.chroot_dir
+            / "etc/systemd/system/getty@tty1.service.d/truwipe-recovery.conf"
+        ).read_text(encoding="utf-8")
+        if (
+            "ConditionKernelCommandLine=truwipe.recovery" not in recovery_getty
+            or "ExecStart=-/sbin/agetty --noclear %I 115200 linux"
+            not in recovery_getty
+            or "autologin" in recovery_getty.lower()
+        ):
+            raise BuildError(
+                "The diagnostic tty must use an authenticated agetty login."
+            )
+
+        passwd_lines = passwd.splitlines()
+        recovery_line = next(
+            (
+                line.split(":")
+                for line in passwd_lines
+                if line.startswith(f"{RECOVERY_USER}:")
+            ),
+            None,
+        )
+        shadow_file = self.chroot_dir / "etc/shadow"
+        shadow_lines = shadow_file.read_text(
+            encoding="utf-8",
+            errors="replace",
+        ).splitlines()
+        kiosk_shadow = next(
+            (
+                line.split(":")
+                for line in shadow_lines
+                if line.startswith("kiosk:")
+            ),
+            None,
+        )
+        recovery_shadow = next(
+            (
+                line.split(":")
+                for line in shadow_lines
+                if line.startswith(f"{RECOVERY_USER}:")
+            ),
+            None,
+        )
+        if (
+            kiosk_shadow is None
+            or len(kiosk_shadow) < 2
+            or not kiosk_shadow[1].startswith(("!", "*"))
+            or recovery_line is None
+            or len(recovery_line) < 7
+            or recovery_line[6] != "/bin/bash"
+            or recovery_shadow is None
+            or len(recovery_shadow) < 2
+            or not recovery_shadow[1]
+            or recovery_shadow[1].startswith(("!", "*"))
+        ):
+            raise BuildError(
+                "The kiosk account must remain locked and the recovery "
+                "account must have a password."
+            )
+
+        group_lines = (
+            self.chroot_dir / "etc/group"
+        ).read_text(encoding="utf-8", errors="replace").splitlines()
+        sudo_members = set()
+        for line in group_lines:
+            fields = line.split(":")
+            if len(fields) >= 4 and fields[0] == "sudo":
+                sudo_members.update(
+                    member for member in fields[3].split(",") if member
+                )
+        if RECOVERY_USER in sudo_members:
+            raise BuildError(
+                "The recovery account must not belong to the sudo group."
+            )
+
+        sudoers_paths = [
+            self.chroot_dir / "etc/sudoers",
+            *(self.chroot_dir / "etc/sudoers.d").glob("*"),
+        ]
+        for sudoers_path in sudoers_paths:
+            if (
+                sudoers_path.is_file()
+                and RECOVERY_USER in sudoers_path.read_text(
+                    encoding="utf-8",
+                    errors="replace",
+                )
+            ):
+                raise BuildError(
+                    "The recovery account must not have a direct sudoers rule."
+                )
+
+        if (
+            'menuentry "TruWipe diagnostic (text console)"' not in grub
+            or "systemd.unit=multi-user.target truwipe.recovery=1 ---" not in grub
+            or grub.count("initrd /casper/initrd") < 2
+        ):
+            raise BuildError(
+                "The text diagnostic GRUB entry is missing or does not use the same initrd."
+            )
+
+        self.log(
+            "The required bundled Qt xcb plugin is present; phase 3 validates its and TruWipe's native dependencies inside the chroot."
+        )
+
+    def verify_runtime_packages(self):
+        manifest = self.staging_dir / "casper/filesystem.manifest"
+        if not manifest.is_file():
+            raise BuildError("The generated Ubuntu package manifest is missing.")
+
+        installed = {
+            line.split(None, 1)[0]
+            for line in manifest.read_text(
+                encoding="utf-8",
+                errors="replace",
+            ).splitlines()
+            if line.split(None, 1)
+        }
+        required = {
+            "casper",
+            "systemd",
+            "xserver-xorg",
+            "xserver-xorg-core",
+            "xserver-xorg-input-all",
+            "xserver-xorg-video-all",
+            "xinit",
+            "openbox",
+            "xterm",
+        }
+        missing = sorted(required - installed)
+        if missing:
+            raise BuildError(
+                "The Ubuntu runtime package manifest is missing required "
+                "live-boot or graphical packages: " + ", ".join(missing)
+            )
+
+        kernel_images = [
+            package
+            for package in installed
+            if re.fullmatch(r"linux-image-[0-9].*", package)
+        ]
+        if not kernel_images:
+            raise BuildError(
+                "The Ubuntu runtime package manifest contains no versioned kernel image."
+            )
+
+        modules_dir = self.chroot_dir / "lib/modules"
+        firmware_dir = self.chroot_dir / "lib/firmware"
+        if not modules_dir.is_dir() or not any(modules_dir.iterdir()):
+            raise BuildError("The Ubuntu kernel module tree is missing.")
+        if not firmware_dir.is_dir() or not any(firmware_dir.iterdir()):
+            raise BuildError("The Ubuntu firmware tree is missing.")
+
+        self.log(
+            "Live-boot, systemd, Xorg, input/video driver, kernel and firmware "
+            "package/filesystem checks passed."
+        )
+
+    def verify_staged_boot_files(self):
+        grub_config = self.staging_dir / "boot/grub/grub.cfg"
+        kernel = self.staging_dir / "casper/vmlinuz"
+        initrd = self.staging_dir / "casper/initrd"
+        bios_loader = (
+            self.staging_dir / "boot/grub/i386-pc/eltorito.img"
+        )
+        uefi_loader = self.staging_dir / "EFI/boot/bootx64.efi"
+        required = (grub_config, kernel, initrd, bios_loader, uefi_loader)
+        missing = [str(path) for path in required if not path.is_file()]
+        if missing:
+            raise BuildError(
+                "Staged BIOS/UEFI boot files are missing: "
+                + ", ".join(missing)
+            )
+
+        config = grub_config.read_text(encoding="utf-8")
+        if (
+            "linux /casper/vmlinuz" not in config
+            or "initrd /casper/initrd" not in config
+        ):
+            raise BuildError(
+                "GRUB does not reference the staged kernel and initrd."
+            )
+
+        run_command(
+            ["grub-script-check", str(grub_config)],
+            logger=self.logger,
+        )
+
+        self.log(
+            "Staged GRUB syntax and bootloader files verified."
+        )
+
+    def verify_iso_grub_configuration(self, iso_path):
+        """Check the GRUB script actually stored in the generated ISO."""
+
+        with tempfile.TemporaryDirectory(
+            prefix=".iso-grub-check-",
+            dir=self.build_output,
+        ) as check_dir:
+            grub_config = Path(check_dir) / "grub.cfg"
+            run_command(
+                [
+                    "xorriso",
+                    "-osirrox",
+                    "on",
+                    "-indev",
+                    str(iso_path),
+                    "-extract",
+                    "/boot/grub/grub.cfg",
+                    str(grub_config),
+                ],
+                logger=self.logger,
+            )
+
+            if not grub_config.is_file():
+                raise BuildError(
+                    "The generated ISO does not contain /boot/grub/grub.cfg."
+                )
+
+            content = grub_config.read_text(encoding="utf-8")
+            required_entries = (
+                'menuentry "TruWipe v',
+                'menuentry "TruWipe diagnostic (text console)"',
+                "linux /casper/vmlinuz",
+                "initrd /casper/initrd",
+            )
+            missing = [
+                entry for entry in required_entries
+                if entry not in content
+            ]
+            if missing:
+                raise BuildError(
+                    "The generated ISO GRUB config is missing expected "
+                    "kiosk boot entries or kernel paths: "
+                    + ", ".join(missing)
+                )
+
+            run_command(
+                ["grub-script-check", str(grub_config)],
+                logger=self.logger,
+            )
+
+        self.log(
+            "GRUB config extracted from the generated ISO and syntax-checked."
+        )
 
     def build_main_squashfs(self):
         self.progress(
@@ -655,18 +1300,20 @@ class RecompressIsoBuilder:
             "Building TruWipe Ubuntu filesystem image..."
         )
 
-        casper = self.staging_dir / "casper"
-        final_image = (
-            casper / "minimal.standard.live.squashfs"
-        )
+        if not self.primary_casper_layer:
+            raise BuildError(
+                "The primary Casper filesystem layer was not identified."
+            )
+        final_image = self.staging_dir / self.primary_casper_layer
+        final_image.parent.mkdir(parents=True, exist_ok=True)
 
         if final_image.exists():
             self.log(
                 "Replacing the original top Casper layer with the merged TruWipe filesystem."
             )
 
-        temporary_image = casper / (
-            f".minimal.standard.live.{os.getpid()}.tmp.squashfs"
+        temporary_image = final_image.parent / (
+            f".{final_image.stem}.{os.getpid()}.tmp.squashfs"
         )
 
         try:
@@ -687,8 +1334,6 @@ class RecompressIsoBuilder:
                 logger=self.logger,
             )
 
-            self.verify_squashfs(temporary_image)
-
             os.replace(temporary_image, final_image)
 
         except Exception:
@@ -699,6 +1344,56 @@ class RecompressIsoBuilder:
         self.log(
             f"Main SquashFS created: {final_image.stat().st_size:,} bytes"
         )
+
+    def create_empty_casper_parent_layers(self):
+        """Create valid empty SquashFS parent layers required by Casper."""
+
+        for layer_path in self.casper_layer_paths:
+            if layer_path == self.primary_casper_layer:
+                continue
+
+            image = self.staging_dir / layer_path
+            if image.exists():
+                raise BuildError(
+                    f"Casper parent layer already exists: {image}"
+                )
+
+            image.parent.mkdir(parents=True, exist_ok=True)
+
+            with tempfile.TemporaryDirectory(
+                prefix=".empty-casper-layer-",
+                dir=self.build_output,
+            ) as empty_dir:
+                temporary_image = image.parent / (
+                    f".{image.stem}.{os.getpid()}.empty.tmp.squashfs"
+                )
+                try:
+                    run_command(
+                        [
+                            "mksquashfs",
+                            empty_dir,
+                            str(temporary_image),
+                            "-comp",
+                            "xz",
+                            "-b",
+                            "1M",
+                            "-noappend",
+                            "-no-recovery",
+                        ],
+                        logger=self.logger,
+                    )
+                    os.link(temporary_image, image)
+                    temporary_image.unlink()
+                    self.verify_squashfs(image)
+                except Exception:
+                    if temporary_image.exists():
+                        temporary_image.unlink()
+                    raise
+
+            self.log(
+                f"Created valid empty Casper parent layer: {layer_path}"
+                f" ({image.stat().st_size:,} bytes)"
+            )
 
     # ---------------------------------------------------------
     # ISO metadata
@@ -765,6 +1460,8 @@ class RecompressIsoBuilder:
             "md5sum.txt",
             "isolinux/boot.cat",
             "isolinux/isolinux.bin",
+            # xorriso patches the BIOS boot image with GRUB boot information.
+            "boot/grub/i386-pc/eltorito.img",
         }
 
         entries = []
@@ -863,6 +1560,31 @@ class RecompressIsoBuilder:
                 raise BuildError(
                     f"Original ISO boot metadata is incomplete: {option}"
                 )
+
+        try:
+            bios_position = filtered.index("-b")
+            efi_position = filtered.index("-e")
+            append_position = filtered.index("-append_partition")
+            bios_path = filtered[bios_position + 1]
+            efi_path = filtered[efi_position + 1]
+            appended_partition = filtered[append_position + 1]
+            appended_source = filtered[append_position + 3]
+        except IndexError as error:
+            raise BuildError(
+                "Original ISO boot metadata contains an incomplete boot entry."
+            ) from error
+
+        if (
+            bios_path != "/boot/grub/i386-pc/eltorito.img"
+            or not efi_path.startswith("--interval:appended_partition_2")
+            or appended_partition != "2"
+            or not appended_source.startswith("--interval:local_fs:")
+            or not appended_source.endswith(str(self.source_iso))
+        ):
+            raise BuildError(
+                "Original ISO boot arguments do not reference the expected "
+                "BIOS GRUB image and source ISO appended EFI partition."
+            )
 
         return filtered
 
@@ -967,8 +1689,111 @@ class RecompressIsoBuilder:
                     "Missing: " + ", ".join(missing_options)
                 )
 
+            self.verify_iso_grub_configuration(temporary_output)
+
+            def option_value(option):
+                try:
+                    position = verified_arguments.index(option)
+                    return verified_arguments[position + 1]
+                except (ValueError, IndexError) as error:
+                    raise BuildError(
+                        f"Generated ISO boot report has no value for {option}."
+                    ) from error
+
+            bios_path = option_value("-b")
+            efi_path = option_value("-e")
+            append_position = verified_arguments.index("-append_partition")
+            if (
+                bios_path != "/boot/grub/i386-pc/eltorito.img"
+                or not (self.staging_dir / bios_path.lstrip("/")).is_file()
+                or not efi_path.startswith("--interval:appended_partition_2")
+                or len(verified_arguments) <= append_position + 3
+                or verified_arguments[append_position + 1] != "2"
+            ):
+                raise BuildError(
+                    "Generated ISO BIOS/UEFI entries do not reference the "
+                    "staged BIOS image and appended EFI partition 2."
+                )
+
+            with tempfile.TemporaryDirectory(
+                prefix=".iso-boot-image-check-",
+                dir=self.build_output,
+            ) as boot_images_dir:
+                run_command(
+                    [
+                        "xorriso",
+                        "-osirrox",
+                        "on",
+                        "-indev",
+                        str(temporary_output),
+                        "-extract_boot_images",
+                        boot_images_dir,
+                    ],
+                    logger=self.logger,
+                )
+
+                extracted = Path(boot_images_dir)
+                bios_image = extracted / "eltorito_img1_bios.img"
+                efi_partition = extracted / "gpt_part2_efi.img"
+                efi_boot_image = extracted / "eltorito_img2_uefi.img"
+                required_images = (
+                    bios_image,
+                    efi_partition,
+                    efi_boot_image,
+                    extracted / "mbr_code_grub2.img",
+                )
+                missing_images = [
+                    str(image.name)
+                    for image in required_images
+                    if not image.is_file() or image.stat().st_size == 0
+                ]
+                if missing_images:
+                    raise BuildError(
+                        "xorriso could not extract valid BIOS/UEFI boot data: "
+                        + ", ".join(missing_images)
+                    )
+
+                if (
+                    hashlib.sha256(efi_partition.read_bytes()).digest()
+                    != hashlib.sha256(efi_boot_image.read_bytes()).digest()
+                ):
+                    raise BuildError(
+                        "The UEFI El Torito image does not match appended GPT "
+                        "partition 2."
+                    )
+
+                efi_files = run_command(
+                    [
+                        "grub-fstest",
+                        str(efi_partition),
+                        "ls",
+                        "/EFI/BOOT",
+                    ],
+                    logger=self.logger,
+                )
+                efi_file_names = {
+                    name.lower()
+                    for name in efi_files.stdout.split()
+                }
+                if not {"bootx64.efi", "grubx64.efi"}.issubset(efi_file_names):
+                    raise BuildError(
+                        "The appended UEFI FAT image is missing BOOTX64.EFI "
+                        "or GRUBX64.EFI."
+                    )
+
+                fat_check = run_command(
+                    ["fsck.fat", "-n", str(efi_partition)],
+                    logger=self.logger,
+                    check=False,
+                )
+                if fat_check.returncode != 0:
+                    raise BuildError(
+                        "The appended UEFI FAT image failed fsck.fat validation."
+                    )
+
             self.log(
-                "Generated ISO BIOS and UEFI boot metadata verified."
+                "Generated ISO BIOS image path, GRUB2 MBR, appended EFI "
+                "partition, El Torito EFI image and FAT filesystem verified."
             )
 
             # Hard-link publication fails instead of overwriting
@@ -1017,9 +1842,15 @@ class RecompressIsoBuilder:
         self.write_grub_configuration()
 
         self.build_main_squashfs()
+        self.create_empty_casper_parent_layers()
 
         self.write_filesystem_size()
         self.write_filesystem_manifest()
+        self.verify_staged_boot_files()
+        self.verify_kiosk_startup()
+        self.verify_runtime_packages()
+        self.verify_truwipe_payload()
+        self.verify_casper_layers()
         self.generate_md5_file()
 
         self.create_final_iso()

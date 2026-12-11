@@ -1057,7 +1057,7 @@ class Ui_MainWindow(object):
         )
         if HARD_NO_MAXIMIZE:
             MainWindow.setWindowFlag(QtCore.Qt.WindowType.Dialog, True)
-        MainWindow.setFixedSize(900, 650)
+        MainWindow.setFixedSize(960, 720)
         font = QtGui.QFont()
         font.setFamilies(["Inter", "Ubuntu", "DejaVu Sans", "Noto Sans"])
         font.setPixelSize(15)
@@ -1220,7 +1220,7 @@ class Ui_MainWindow(object):
 
         self.customLayout = QtWidgets.QVBoxLayout(self.page_customISO)
         self.customLayout.setContentsMargins(0, 0, 0, 0)
-        self.customLayout.setSpacing(14)
+        self.customLayout.setSpacing(8)
         self.customLayout.setObjectName("customLayout")
 
         self.label_customTitle = QtWidgets.QLabel(parent=self.page_customISO)
@@ -1251,7 +1251,7 @@ class Ui_MainWindow(object):
         self.customOutputPath.setReadOnly(True)
         self.customOutputPath.setObjectName("customOutputPath")
         self.customOutputPath.setPlaceholderText(
-            "Choose where to save the custom ISO"
+            "Choose where to save the optimized ISO"
         )
 
         self.outputPathLayout.addWidget(self.customOutputPath)
@@ -1290,6 +1290,71 @@ class Ui_MainWindow(object):
         self.retranslateUi(MainWindow)
         self.stackedWidget_pages.setCurrentIndex(0)
         QtCore.QMetaObject.connectSlotsByName(MainWindow)
+
+        # Compact and align the Custom ISO form after the backend inserts it.
+        # This only changes frontend layout geometry; widget names and styles remain unchanged.
+        def align_custom_layout():
+            panel = MainWindow.findChild(QtWidgets.QWidget, "customIsoPanel")
+            if panel is None:
+                return
+
+            main_layout = panel.layout()
+            if main_layout is None:
+                return
+            main_layout.setContentsMargins(0, 0, 0, 0)
+            main_layout.setSpacing(6)
+
+            for line_edit in panel.findChildren(QtWidgets.QLineEdit):
+                line_edit.setMinimumHeight(38)
+                line_edit.setMaximumHeight(38)
+            for combo in panel.findChildren(QtWidgets.QComboBox):
+                combo.setMinimumHeight(38)
+                combo.setMaximumHeight(38)
+            for button in panel.findChildren(QtWidgets.QPushButton):
+                if button.objectName() in (
+                    "truwipeBuildBrowse", "customIsoBrowse", "customOutputBrowse"
+                ):
+                    button.setMinimumSize(QtCore.QSize(120, 38))
+                    button.setMaximumHeight(38)
+                elif button.objectName() in (
+                    "customUnmountButton", "customCleanupButton"
+                ):
+                    button.setMinimumHeight(38)
+                elif button.objectName() == "customBuildButton":
+                    button.setMinimumHeight(46)
+                    button.setMaximumHeight(46)
+
+            progress = panel.findChild(QtWidgets.QProgressBar, "customProgress")
+            if progress is not None:
+                progress.setMinimumHeight(28)
+                progress.setMaximumHeight(28)
+
+            labels = panel.findChildren(QtWidgets.QLabel, "customFieldLabel")
+            label_by_text = {label.text(): label for label in labels}
+            os_label = label_by_text.get("Operating System:")
+            version_label = label_by_text.get("Ubuntu Version:")
+            os_type = panel.findChild(QtWidgets.QComboBox, "customOsType")
+            os_version = panel.findChild(QtWidgets.QLineEdit, "customOsVersion")
+
+            if os_label is not None and os_type is not None and version_label is not None and os_version is not None:
+                for widget in (os_label, os_type, version_label, os_version):
+                    index = main_layout.indexOf(widget)
+                    if index >= 0:
+                        main_layout.takeAt(index)
+
+                os_grid = QtWidgets.QGridLayout()
+                os_grid.setContentsMargins(0, 0, 0, 0)
+                os_grid.setHorizontalSpacing(12)
+                os_grid.setVerticalSpacing(4)
+                os_grid.addWidget(os_label, 0, 0)
+                os_grid.addWidget(os_type, 1, 0)
+                os_grid.addWidget(version_label, 0, 1)
+                os_grid.addWidget(os_version, 1, 1)
+                os_grid.setColumnStretch(0, 1)
+                os_grid.setColumnStretch(1, 1)
+                main_layout.insertLayout(0, os_grid)
+
+        QtCore.QTimer.singleShot(0, align_custom_layout)
 
     def retranslateUi(self, MainWindow):
         _translate = QtCore.QCoreApplication.translate
@@ -1369,7 +1434,7 @@ class Ui_MainWindow(object):
         )
 
         self.label_customOutput.setText(
-            _translate("MainWindow", "Save Custom ISO Location")
+            _translate("MainWindow", "Save Optimized ISO As")
         )
 
 
@@ -1377,4 +1442,3 @@ class Ui_MainWindow(object):
         self.label_version.setText(
             _translate("MainWindow", "Version " + APP_VERSION)
         )
-

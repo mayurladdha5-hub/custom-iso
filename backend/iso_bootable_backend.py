@@ -616,13 +616,18 @@ class IsoBootableWindow(QMainWindow, Ui_MainWindow):
         if self.custom_build_running:
             return
 
+        source_text = self.customIsoPath.text().strip()
+        source_iso = Path(source_text) if source_text else None
         output_dir = PROJECT_ROOT / "output"
-        output_dir.mkdir(parents=True, exist_ok=True)
+
+        default_output = (
+            output_dir / "TruWipe-Ubuntu-24.04.4-amd64-bootfix.iso"
+        )
 
         file_path, _ = QFileDialog.getSaveFileName(
             self,
-            "Save Custom Ubuntu ISO",
-            str(output_dir / "TruWipe-Ubuntu-24.04.4-amd64.iso"),
+            "Save Boot-Fixed Ubuntu ISO",
+            str(default_output),
             "ISO Files (*.iso)",
         )
 
@@ -631,7 +636,7 @@ class IsoBootableWindow(QMainWindow, Ui_MainWindow):
             if path.suffix.lower() != ".iso":
                 path = path.with_name(path.name + ".iso")
 
-            if path.resolve() == Path(self.customIsoPath.text()).resolve() if self.customIsoPath.text() else False:
+            if source_iso and path.resolve() == source_iso.resolve():
                 QMessageBox.warning(self, "Invalid Output", "The custom ISO cannot overwrite the source ISO.")
                 return
 
@@ -644,15 +649,12 @@ class IsoBootableWindow(QMainWindow, Ui_MainWindow):
                 return
 
             if path.exists():
-                answer = QMessageBox.question(
+                QMessageBox.warning(
                     self,
-                    "Overwrite Existing ISO",
-                    f"The file already exists:\n{path}\n\nOverwrite it?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.No,
+                    "Output Already Exists",
+                    f"The file already exists:\n{path}\n\nChoose a different filename. Existing files are never overwritten.",
                 )
-                if answer != QMessageBox.StandardButton.Yes:
-                    return
+                return
 
             self.customOutputPath.setText(str(path))
 
@@ -1025,8 +1027,17 @@ class IsoBootableWindow(QMainWindow, Ui_MainWindow):
         self.customStatus.setText(message)
         self.statusBar().showMessage(message)
 
-    def handle_custom_build_success(self, output):
-        self.custom_iso_success(output)
+    def handle_custom_build_success(
+        self,
+        output,
+        recovery_username,
+        recovery_password,
+    ):
+        self.custom_iso_success(
+            output,
+            recovery_username,
+            recovery_password,
+        )
 
     def handle_custom_build_error(self, message):
         self.custom_iso_error(message)
@@ -1037,7 +1048,7 @@ class IsoBootableWindow(QMainWindow, Ui_MainWindow):
             "Build workspace created. Temporary files will remain until you choose Cleanup Workspace."
         )
 
-    def custom_iso_success(self, output):
+    def custom_iso_success(self, output, recovery_username, recovery_password):
         self.customProgress.setValue(100)
 
         self.customStatus.setText(
@@ -1048,13 +1059,25 @@ class IsoBootableWindow(QMainWindow, Ui_MainWindow):
             "Custom ISO build completed."
         )
 
-        QMessageBox.information(
-            self,
-            "Custom ISO Created",
+        recovery_dialog = QMessageBox(self)
+        recovery_dialog.setWindowTitle("Custom ISO Created")
+        recovery_dialog.setText(
             "Your custom Ubuntu ISO has been generated successfully.\n\n"
             f"{output}\n\n"
-            "You can now test it in a virtual machine."
+            "Save these recovery credentials securely. They are shown only "
+            "once and are not saved by this application.\n\n"
+            f"Recovery user: {recovery_username}\n"
+            f"Recovery password: {recovery_password}\n\n"
+            "Use the TruWipe diagnostic (text console) GRUB entry to sign in. "
+            "This account is unprivileged and is intended for reading "
+            "diagnostic logs."
         )
+        recovery_dialog.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+            | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
+        recovery_dialog.setStandardButtons(QMessageBox.StandardButton.Ok)
+        recovery_dialog.exec()
 
         # Clear the form after successful completion
         QTimer.singleShot(1000, self.clear_custom_iso_form)

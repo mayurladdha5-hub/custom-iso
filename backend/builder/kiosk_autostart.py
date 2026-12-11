@@ -1,4 +1,5 @@
-import shlex
+import secrets
+import subprocess
 from pathlib import Path
 
 from backend.builder.common_functions import (
@@ -10,6 +11,7 @@ from backend.builder.common_functions import (
 
 
 KIOSK_USER = "kiosk"
+RECOVERY_USER = "truwipe-recovery"
 TRUWIPE_BINARY = Path("/opt/.phoenix/TruWipe/TruWipe")
 
 
@@ -32,6 +34,8 @@ class KioskAutostartBuilder:
         self.kiosk_home = self.chroot_dir / "home" / KIOSK_USER
         self.truwipe_binary = self.chroot_dir / TRUWIPE_BINARY.relative_to("/")
         self.systemd_dir = self.chroot_dir / "etc/systemd/system"
+        self.recovery_username = RECOVERY_USER
+        self.recovery_password = None
 
     def log(self, message):
         if self.logger:
@@ -220,13 +224,89 @@ class KioskAutostartBuilder:
 
         self.log("Kiosk account password locked.")
 
+    def create_recovery_user(self):
+        """Create an unprivileged account for authenticated diagnostics."""
+
+        self.progress(15, "Creating authenticated recovery account...")
+
+        result = self.run_chroot(
+            ["id", "-u", RECOVERY_USER],
+            check=False,
+        )
+        if result.returncode == 0:
+            raise BuildError(
+                f"Recovery account already exists; refusing to reuse it: "
+                f"{RECOVERY_USER}"
+            )
+
+        group_file = self.chroot_dir / "etc/group"
+        if not group_file.is_file():
+            raise BuildError("Target /etc/group is missing.")
+
+        available_groups = {
+            line.split(":", 1)[0]
+            for line in group_file.read_text(
+                encoding="utf-8",
+                errors="replace",
+            ).splitlines()
+            if ":" in line
+        }
+        if KIOSK_USER not in available_groups:
+            raise BuildError(
+                "The kiosk group is missing; recovery cannot access kiosk diagnostics."
+            )
+
+        supplementary_groups = [
+            group
+            for group in (KIOSK_USER, "adm", "systemd-journal")
+            if group in available_groups
+        ]
+        self.run_chroot([
+            "useradd",
+            "--create-home",
+            "--shell",
+            "/bin/bash",
+            "--groups",
+            ",".join(supplementary_groups),
+            RECOVERY_USER,
+        ])
+
+        password = secrets.token_urlsafe(32)
+        try:
+            result = subprocess.run(
+                [
+                    "chroot",
+                    str(self.chroot_dir),
+                    "/usr/sbin/chpasswd",
+                ],
+                input=f"{RECOVERY_USER}:{password}\n",
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+        except OSError as error:
+            raise BuildError(
+                f"Could not set the recovery account password: {error}"
+            ) from error
+
+        if result.returncode != 0:
+            raise BuildError(
+                "Could not set the recovery account password: "
+                + (result.stderr.strip() or f"chpasswd exited {result.returncode}")
+            )
+
+        self.recovery_password = password
+        self.log(
+            "Created an authenticated, unprivileged recovery account; "
+            "credentials are not written to build logs."
+        )
+
     def configure_sudoers(self):
         """
-        Configure passwordless sudo for kiosk.
+        Retain the kiosk runtime sudo rule without granting it to recovery.
 
-        SECURITY NOTE:
-        NOPASSWD: ALL grants unrestricted root privileges.
-        This preserves the original reference configuration.
+        NOPASSWD: ALL is unrestricted; the separate recovery account is
+        intentionally excluded from this rule and privileged groups.
         """
 
         self.progress(20, "Configuring kiosk sudo permissions...")
@@ -250,18 +330,100 @@ class KioskAutostartBuilder:
         self.log("Kiosk sudoers configuration validated.")
 
     def mask_getty_services(self):
-        """Prevent virtual terminal login prompts."""
+        """Provide an authenticated-mode recovery shell on tty1 only."""
 
-        self.progress(30, "Disabling virtual terminal getty services...")
+        self.progress(30, "Configuring the diagnostic tty recovery shell...")
 
-        for number in range(1, 7):
-            service = (
-                f"/etc/systemd/system/getty@tty{number}.service"
+        getty_unit = self.systemd_dir / "getty@tty1.service"
+        if getty_unit.is_symlink():
+            target = str(getty_unit.readlink())
+            if target != "/dev/null":
+                raise BuildError(
+                    "Refusing to replace unexpected tty1 getty symlink: "
+                    f"{getty_unit} -> {target}"
+                )
+            getty_unit.unlink()
+            self.log("Removed inherited tty1 getty mask for recovery mode.")
+        elif getty_unit.exists() and not getty_unit.is_file():
+            raise BuildError(
+                f"Unexpected tty1 getty unit type: {getty_unit}"
             )
 
-            self.create_symlink(service, "/dev/null")
+        recovery_getty = """\
+[Unit]
+ConditionKernelCommandLine=truwipe.recovery
 
-        self.log("Getty services tty1 through tty6 masked.")
+[Service]
+ExecStart=
+ExecStart=-/sbin/agetty --noclear %I 115200 linux
+"""
+        self.write_file(
+            "/etc/systemd/system/getty@tty1.service.d/truwipe-recovery.conf",
+            recovery_getty,
+        )
+
+        for number in range(2, 7):
+            self.create_symlink(
+                f"/etc/systemd/system/getty@tty{number}.service",
+                "/dev/null",
+            )
+
+        self.log(
+            "tty1 provides password-authenticated recovery only in diagnostic "
+            "mode; tty2 through tty6 remain masked."
+        )
+
+    def mask_display_manager(self):
+        """Prevent display-manager aliases and direct GDM starts."""
+
+        self.progress(35, "Masking the desktop display manager...")
+
+        display_manager = self.systemd_dir / "display-manager.service"
+        if display_manager.is_symlink():
+            target = str(display_manager.readlink())
+            if target == "/dev/null":
+                self.log("display-manager.service is already masked.")
+            elif target in {
+                "/lib/systemd/system/gdm3.service",
+                "/usr/lib/systemd/system/gdm3.service",
+            }:
+                display_manager.unlink()
+                display_manager.symlink_to("/dev/null")
+            else:
+                raise BuildError(
+                    "Refusing to replace unexpected display-manager symlink: "
+                    f"{display_manager} -> {target}"
+                )
+        elif display_manager.exists():
+            raise BuildError(
+                "Refusing to replace an existing display-manager unit: "
+                f"{display_manager}"
+            )
+        else:
+            display_manager.symlink_to("/dev/null")
+
+        gdm_service = self.systemd_dir / "gdm3.service"
+        if gdm_service.is_symlink():
+            target = str(gdm_service.readlink())
+            if target == "/dev/null":
+                self.log("gdm3.service is already masked.")
+            else:
+                raise BuildError(
+                    "Refusing to replace unexpected gdm3.service symlink: "
+                    f"{gdm_service} -> {target}"
+                )
+        elif gdm_service.exists():
+            raise BuildError(
+                "Refusing to replace an existing gdm3.service unit: "
+                f"{gdm_service}"
+            )
+        else:
+            gdm_service.symlink_to("/dev/null")
+
+        self.log(
+            "Masked both display-manager.service and gdm3.service to prevent "
+            "direct or alias-based GDM startup."
+        )
 
     def configure_kiosk_service(self):
         """Create and enable the kiosk systemd service."""
@@ -273,15 +435,24 @@ class KioskAutostartBuilder:
 Description=TruWipe Kiosk Session
 After=systemd-user-sessions.service getty@tty1.service plymouth-quit-wait.service
 Conflicts=getty@tty1.service
+StartLimitIntervalSec=300
+StartLimitBurst=3
+ConditionKernelCommandLine=!truwipe.recovery
 
 [Service]
 User={KIOSK_USER}
 Group={KIOSK_USER}
+WorkingDirectory=/home/{KIOSK_USER}
+Environment=HOME=/home/{KIOSK_USER}
+Environment=QT_AUTO_SCREEN_SCALE_FACTOR=0
+Environment=QT_DEBUG_PLUGINS=1
 PAMName=login
 Type=idle
-ExecStart=/usr/bin/startx
-Restart=always
-RestartSec=1
+ExecStart=/usr/bin/startx -- -logfile /home/{KIOSK_USER}/Xorg.0.log -logverbose 6
+Restart=on-failure
+RestartSec=10
+ExecStartPre=/bin/sh -c 'printf "===== kiosk.service start: %s =====\\n" "$(date --iso-8601=seconds)" >> /home/{KIOSK_USER}/truwipe-boot.log'
+ExecStopPost=/bin/sh -c 'printf "kiosk result=%s exit=%s status=%s at %s\\n" "$SERVICE_RESULT" "$EXIT_CODE" "$EXIT_STATUS" "$(date --iso-8601=seconds)" >> /home/{KIOSK_USER}/truwipe-boot.log'
 StandardInput=tty
 StandardOutput=journal
 StandardError=journal
@@ -322,18 +493,24 @@ WantedBy=multi-user.target
 #!/bin/sh
 
 # Disable display power management and screen blanking.
-xset -dpms
-xset s off
-xset s noblank
+BOOT_LOG=/home/kiosk/truwipe-boot.log
+{
+    echo "===== X session startup: $(date --iso-8601=seconds) ====="
+    id
+    env | sort | grep -E '^(DISPLAY|HOME|PATH|QT_|XAUTHORITY|XDG_)=' || true
+} >>"$BOOT_LOG" 2>&1
+xset -dpms >>"$BOOT_LOG" 2>&1 || echo "xset -dpms failed: $?" >>"$BOOT_LOG"
+xset s off >>"$BOOT_LOG" 2>&1 || echo "xset s off failed: $?" >>"$BOOT_LOG"
+xset s noblank >>"$BOOT_LOG" 2>&1 || echo "xset s noblank failed: $?" >>"$BOOT_LOG"
 
 # Use a black background during application startup.
-xsetroot -solid black
+xsetroot -solid black >>"$BOOT_LOG" 2>&1 || echo "xsetroot failed: $?" >>"$BOOT_LOG"
 
 # Detect the connected display resolution.
-xrandr --auto
+xrandr --auto >>"$BOOT_LOG" 2>&1 || echo "xrandr --auto failed: $?" >>"$BOOT_LOG"
 
 # Start the Openbox session.
-exec openbox-session
+exec openbox-session >>"$BOOT_LOG" 2>&1
 """
 
         self.write_file(
@@ -355,12 +532,27 @@ elif command -v compton >/dev/null 2>&1; then
     compton --backend xrender --vsync drm &
 fi
 
-# Launch TruWipe and exit Openbox when it closes.
+# Keep Openbox alive after TruWipe exits and provide a recovery terminal.
 (
-    QT_AUTO_SCREEN_SCALE_FACTOR=0 {binary}
-    openbox --exit
+    LOG=/home/kiosk/truwipe-boot.log
+    APP_LOG=/home/kiosk/truwipe.log
+    cd /opt/.phoenix/TruWipe || exit 1
+    {
+        echo "===== TruWipe launch: $(date --iso-8601=seconds) ====="
+        printf 'DISPLAY=%s\\nHOME=%s\\nPWD=%s\\nQT_PLUGIN_PATH=%s\\nQT_QPA_PLATFORM_PLUGIN_PATH=%s\\nLD_LIBRARY_PATH=%s\\n' \\
+            "${DISPLAY-}" "${HOME-}" "$PWD" "${QT_PLUGIN_PATH-}" \\
+            "${QT_QPA_PLATFORM_PLUGIN_PATH-}" "${LD_LIBRARY_PATH-}"
+    } >>"$LOG" 2>&1
+    QT_AUTO_SCREEN_SCALE_FACTOR=0 QT_DEBUG_PLUGINS=1 ./TruWipe >>"$APP_LOG" 2>&1
+    app_status=$?
+    printf '===== TruWipe exit: %s at %s =====\\n' "$app_status" "$(date --iso-8601=seconds)" >>"$LOG"
+    printf 'TruWipe exited with code %s. Logs: %s and %s\\nUse: cd /opt/.phoenix/TruWipe && ./TruWipe\\nJournal: sudo journalctl -b -u kiosk.service\\n' "$app_status" "$APP_LOG" "$LOG" > /home/kiosk/recovery.txt
+    if command -v xterm >/dev/null 2>&1; then
+        xterm -title 'TruWipe recovery' -geometry 100x30 -e /bin/bash -lc \\
+            'cat /home/kiosk/recovery.txt; echo; echo "Run: less /home/kiosk/truwipe-boot.log /home/kiosk/truwipe.log"; exec bash -i'
+    fi
 ) &
-""".format(binary=shlex.quote(str(TRUWIPE_BINARY)))
+"""
 
         self.write_file(
             "/home/kiosk/.config/openbox/autostart",
@@ -412,7 +604,6 @@ fi
 
         lockdown = """\
 Section "ServerFlags"
-    Option "DontVTSwitch" "true"
     Option "DontZap" "true"
     Option "BlankTime" "0"
     Option "StandbyTime" "0"
@@ -522,6 +713,12 @@ polkit.addRule(function(action, subject) {
         ])
 
         self.run_chroot([
+            "chmod",
+            "0750",
+            "/home/kiosk",
+        ])
+
+        self.run_chroot([
             "chown",
             "-R",
             "kiosk:kiosk",
@@ -538,8 +735,10 @@ polkit.addRule(function(action, subject) {
         self.progress(5, "Phase 4 environment validated.")
 
         self.create_kiosk_user()
+        self.create_recovery_user()
         self.configure_sudoers()
         self.mask_getty_services()
+        self.mask_display_manager()
         self.configure_kiosk_service()
         self.configure_xinitrc()
         self.configure_openbox()

@@ -25,9 +25,18 @@ REMOVE_EXACT = {
     "ubuntu-report",
     "cloud-init",
     "cups",
+    "cups-daemon",
+    "cups-browsed",
+    "printer-driver-gutenprint",
     "avahi-daemon",
     "modemmanager",
     "evolution-data-server",
+    "gnome-shell-extension-appindicator",
+    "gnome-software",
+    "gnome-software-plugin-snap",
+    "gnome-terminal",
+    "nautilus",
+    "gnome-panel",
     "gdm3",
     "ubuntu-desktop",
     "ubuntu-desktop-minimal",
@@ -47,7 +56,43 @@ PRESERVE_PACKAGES = [
     "linux-image-generic",
     "linux-modules-generic",
     "linux-headers-generic",
+    "casper",
+    "initramfs-tools",
+    "systemd",
+    "udev",
+    "grub-common",
+    "grub-pc",
+    "grub-pc-bin",
+    "grub-efi-amd64",
+    "grub-efi-amd64-bin",
+    "xserver-xorg",
+    "xserver-xorg-core",
+    "xserver-xorg-input-all",
+    "xserver-xorg-video-all",
+    "xinit",
+    "openbox",
+    "network-manager",
+    "network-manager-openvpn",
+    "mesa-utils",
+    "libdrm2",
 ]
+
+PRESERVE_PATTERNS = (
+    "linux-*",
+    "casper*",
+    "initramfs*",
+    "systemd*",
+    "udev*",
+    "grub*",
+    "xserver-xorg*",
+    "xorg*",
+    "xinit*",
+    "openbox*",
+    "network-manager*",
+    "libdrm*",
+    "mesa*",
+    "*firmware*",
+)
 
 DIVERT_PATHS = [
     "/usr/sbin/update-initramfs",
@@ -59,6 +104,7 @@ UNWANTED_DIRECTORIES = [
     "usr/share/doc",
     "usr/share/man",
     "var/cache/apt/archives",
+    "var/lib/apt/lists",
     "tmp",
 ]
 
@@ -294,6 +340,101 @@ class ChrootDebloatBuilder:
 
         return sorted(selected)
 
+    def generate_removal_plan(self):
+        """Generate and simulate a de-bloat removal plan without executing it."""
+
+        packages = self.select_packages_for_removal()
+        protected_conflicts = []
+
+        for package in packages:
+            if package in PRESERVE_PACKAGES:
+                protected_conflicts.append(package)
+            if any(fnmatch.fnmatchcase(package, pattern) for pattern in PRESERVE_PATTERNS):
+                protected_conflicts.append(package)
+
+        if protected_conflicts:
+            raise BuildError(
+                "Protected packages are present in the removal plan: "
+                + ", ".join(sorted(set(protected_conflicts)))
+            )
+
+        plan_path = Path(self.config.workspace) / "debloat-removal-plan.txt"
+        plan_path.parent.mkdir(parents=True, exist_ok=True)
+
+        lines = ["TruWipe Stage B package removal plan", "", "Candidates:"]
+        lines.extend(f"  {package}" for package in packages)
+        lines.append("\nProtected package families:")
+        lines.extend(f"  {item}" for item in sorted(PRESERVE_PACKAGES))
+        lines.extend(f"  {item}" for item in sorted(PRESERVE_PATTERNS))
+
+        if packages:
+            simulation = self.run_chroot(
+                ["apt-get", "-s", "purge", "-y", "--", *packages],
+                check=False,
+            )
+            if simulation.returncode != 0:
+                raise BuildError("APT removal simulation failed:\n" + simulation.stdout)
+            simulated_removals = {
+                line.split()[1]
+                for line in simulation.stdout.splitlines()
+                if line.startswith("Remv ") and len(line.split()) > 1
+            }
+            protected_removals = sorted(
+                package
+                for package in simulated_removals
+                if package in PRESERVE_PACKAGES
+                or any(
+                    fnmatch.fnmatchcase(package, pattern)
+                    for pattern in PRESERVE_PATTERNS
+                )
+            )
+            if protected_removals:
+                raise BuildError(
+                    "APT simulation would remove protected packages: "
+                    + ", ".join(protected_removals)
+                )
+            lines.extend(["", "APT simulation:", simulation.stdout])
+
+            reverse_dependencies = set()
+            for package in packages:
+                result = self.run_chroot(
+                    ["apt-cache", "rdepends", "--installed", package],
+                    check=False,
+                )
+                if result.returncode == 0:
+                    reverse_dependencies.update(
+                        line.strip() for line in result.stdout.splitlines()
+                        if line.strip() and not line.startswith(package)
+                        and not line.startswith("Reverse Depends")
+                    )
+            if reverse_dependencies:
+                lines.extend(["", "Reverse dependencies reported:"])
+                lines.extend(f"  {item}" for item in sorted(reverse_dependencies))
+
+            installed_size_kib = 0
+            for package in packages:
+                result = self.run_chroot(
+                    [
+                        "dpkg-query",
+                        "-W",
+                        "-f=${Installed-Size}",
+                        package,
+                    ],
+                    check=False,
+                )
+                if result.returncode == 0 and result.stdout.strip().isdigit():
+                    installed_size_kib += int(result.stdout.strip())
+            lines.extend([
+                "",
+                "Estimated installed-size reduction for selected packages: "
+                f"{installed_size_kib:,} KiB "
+                f"({installed_size_kib / 1024:.1f} MiB).",
+            ])
+
+        plan_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self.log(f"Generated package removal plan: {plan_path}")
+        return plan_path, packages
+
     def purge_unwanted_packages(self):
         self.progress(25, "Identifying unnecessary Ubuntu packages...")
 
@@ -349,12 +490,10 @@ class ChrootDebloatBuilder:
         protected = sorted(
             package
             for package in installed
-            if (
-                package.startswith("linux-image-")
-                or package.startswith("linux-modules-")
-                or package.startswith("linux-firmware")
-                or package.startswith("linux-headers-")
-                or package.startswith("linux-generic")
+            if package.split(":", 1)[0] in PRESERVE_PACKAGES
+            or any(
+                fnmatch.fnmatchcase(package.split(":", 1)[0], pattern)
+                for pattern in PRESERVE_PATTERNS
             )
         )
 
@@ -392,6 +531,35 @@ class ChrootDebloatBuilder:
 
     def autoremove_packages(self):
         self.progress(55, "Removing unused package dependencies...")
+
+        simulation = self.run_chroot(
+            ["apt-get", "-s", "autoremove", "--purge"],
+            check=False,
+        )
+        if simulation.returncode != 0:
+            raise BuildError(
+                "APT autoremove simulation failed:\n" + simulation.stdout
+            )
+
+        simulated_removals = {
+            line.split()[1]
+            for line in simulation.stdout.splitlines()
+            if line.startswith("Remv ") and len(line.split()) > 1
+        }
+        protected_removals = sorted(
+            package
+            for package in simulated_removals
+            if package in PRESERVE_PACKAGES
+            or any(
+                fnmatch.fnmatchcase(package, pattern)
+                for pattern in PRESERVE_PATTERNS
+            )
+        )
+        if protected_removals:
+            raise BuildError(
+                "APT autoremove would remove protected packages: "
+                + ", ".join(protected_removals)
+            )
 
         self.run_chroot(
             ["apt-get", "autoremove", "-y", "--purge"]
@@ -473,6 +641,20 @@ class ChrootDebloatBuilder:
                     shutil.rmtree(item)
 
         self.clean_locale_data()
+
+        for relative_name in UNWANTED_DIRECTORIES:
+            directory = self.chroot_dir / relative_name
+            if directory.is_symlink():
+                directory.unlink()
+            elif directory.is_dir():
+                shutil.rmtree(directory)
+
+            if relative_name in {"usr/share/doc", "usr/share/man", "tmp"}:
+                directory.mkdir(parents=True, exist_ok=True)
+
+        tmp_dir = self.chroot_dir / "tmp"
+        if tmp_dir.is_dir():
+            tmp_dir.chmod(0o1777)
 
         # Remove temporary files without following symlinks.
         temp_dir = self.chroot_dir / "tmp"

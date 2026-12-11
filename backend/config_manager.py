@@ -14,8 +14,12 @@ REQUIRED_COMMANDS = [
     "rsync",
     "unsquashfs",
     "mksquashfs",
+    "unmkinitramfs",
     "chroot",
     "xorriso",
+    "grub-script-check",
+    "grub-fstest",
+    "fsck.fat",
     "dpkg-query",
     "md5sum",
     "du",
@@ -31,6 +35,9 @@ class BuildConfig:
     source_iso: Path
     truwipe_build: Path
     output_iso: Path
+
+    aggressive_debloat: bool = False
+    approve_debloat: bool = False
 
     project_root: Path = PROJECT_ROOT
     workspace: Path = ISO_BUILD_ROOT
@@ -111,6 +118,8 @@ def validate_config(config: BuildConfig):
     # Output validation
     if config.output_iso.suffix.lower() != ".iso":
         errors.append("Output filename must end with .iso.")
+    if config.output_iso == config.source_iso:
+        errors.append("The output ISO cannot overwrite the selected source ISO.")
 
     output_parent = config.output_iso.parent
 

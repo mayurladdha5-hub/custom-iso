@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import uuid
 from pathlib import Path
 
 from PyQt6.QtCore import QThread, pyqtSignal
@@ -13,9 +14,7 @@ from backend.config_manager import BuildConfig, validate_config
 
 HELPER_PATH = Path(__file__).resolve().parent / "privileged_build.py"
 
-WORKSPACE_PATH = Path(
-    "/var/lib/truwipe-iso-builder/24-noble"
-)
+WORKSPACE_ROOT = Path("/var/lib/truwipe-iso-builder/builds")
 
 
 class BuildWorker(QThread):
@@ -23,7 +22,7 @@ class BuildWorker(QThread):
 
     progress_updated = pyqtSignal(int, str)
     status_updated = pyqtSignal(str)
-    build_succeeded = pyqtSignal(str)
+    build_succeeded = pyqtSignal(str, str, str)
     build_failed = pyqtSignal(str)
     build_cancelled = pyqtSignal(str)
 
@@ -40,16 +39,21 @@ class BuildWorker(QThread):
 
         self.os_type = os_type
         self.os_version = os_version
+        self.workspace_path = WORKSPACE_ROOT / (
+            f"bootfix-{uuid.uuid4().hex}"
+        )
         self.config = BuildConfig(
             source_iso=Path(source_iso),
             truwipe_build=Path(truwipe_build),
             output_iso=Path(output_iso),
             project_root=Path(__file__).resolve().parent.parent,
-            workspace=WORKSPACE_PATH,
+            workspace=self.workspace_path,
         )
 
         self._cancel_event = threading.Event()
         self.output_path = None
+        self.recovery_username = None
+        self.recovery_password = None
         self.error_message = None
         self.process = None
         self.cancel_file = None
@@ -85,6 +89,8 @@ class BuildWorker(QThread):
 
         elif event_type == "success":
             self.output_path = Path(event["path"]).resolve()
+            self.recovery_username = str(event.get("recovery_username", ""))
+            self.recovery_password = str(event.get("recovery_password", ""))
 
         elif event_type in ("error", "cancelled"):
             self.error_message = str(
@@ -130,7 +136,7 @@ class BuildWorker(QThread):
                 "--project-root",
                 str(self.config.project_root),
                 "--workspace",
-                str(WORKSPACE_PATH),
+                str(self.workspace_path),
                 "--cancel-file",
                 str(self.cancel_file),
             ]
@@ -182,7 +188,11 @@ class BuildWorker(QThread):
             stderr_thread.join(timeout=5)
 
             if self.output_path is not None and return_code == 0:
-                self.build_succeeded.emit(str(self.output_path))
+                self.build_succeeded.emit(
+                    str(self.output_path),
+                    self.recovery_username or "",
+                    self.recovery_password or "",
+                )
                 return
 
             if self.error_message:

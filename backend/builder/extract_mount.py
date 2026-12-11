@@ -62,10 +62,10 @@ class ExtractMountBuilder:
             )
 
         if directory.exists() and any(directory.iterdir()):
-            self.log(
-                f"Removing stale build workspace directory: {directory}"
+            raise BuildError(
+                f"Workspace directory is not empty: {directory}. "
+                "Existing build data will not be removed."
             )
-            shutil.rmtree(directory)
 
         directory.mkdir(parents=True, exist_ok=True)
 

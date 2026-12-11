@@ -44,6 +44,8 @@ def parse_arguments():
     )
 
     parser.add_argument("--cancel-file")
+    parser.add_argument("--aggressive-debloat", action="store_true")
+    parser.add_argument("--approve-debloat", action="store_true")
 
     return parser.parse_args()
 
@@ -74,6 +76,8 @@ def main():
         output_iso=Path(args.output_iso),
         project_root=Path(args.project_root),
         workspace=Path(args.workspace),
+        aggressive_debloat=args.aggressive_debloat,
+        approve_debloat=args.approve_debloat,
     )
 
     def report_progress(value, message):
@@ -103,6 +107,11 @@ def main():
 
     if not output_path.is_file() or output_path.stat().st_size <= 0:
         raise RuntimeError("Builder returned an invalid output ISO.")
+    if not builder.recovery_username or not builder.recovery_password:
+        raise RuntimeError(
+            "The ISO was built without recovery credentials; refusing to "
+            "report a successful build."
+        )
 
     # Give the completed ISO back to the user who launched the GUI.
     os.chown(output_path, caller_uid, caller.pw_gid)
@@ -110,6 +119,8 @@ def main():
     send_event(
         "success",
         path=str(output_path),
+        recovery_username=builder.recovery_username,
+        recovery_password=builder.recovery_password,
         message="TruWipe custom ISO created successfully.",
     )
 

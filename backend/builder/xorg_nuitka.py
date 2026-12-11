@@ -19,8 +19,12 @@ XORG_PACKAGES = [
     "xinit",
     "openbox",
     "x11-xserver-utils",
+    "xterm",
     "curl",
     "ca-certificates",
+    "libxcb-cursor0",
+    "libxcb-cursor0",
+    "libqt6opengl6t64",
 ]
 
 STORAGE_PACKAGES = [
@@ -127,9 +131,9 @@ class XorgNuitkaBuilder:
                 f"TruWipe executable not found: {executable}"
             )
 
-        if not os.access(executable, os.X_OK):
+        if not os.access(executable, os.R_OK):
             raise BuildError(
-                f"TruWipe executable permission is missing: {executable}"
+                f"TruWipe executable is not readable: {executable}"
             )
 
         if self.truwipe_destination.exists() or (
@@ -167,6 +171,15 @@ class XorgNuitkaBuilder:
         if not executable.is_file():
             raise BuildError(
                 "TruWipe executable is missing after copying."
+            )
+
+        if not os.access(executable, os.X_OK):
+            executable.chmod(executable.stat().st_mode | 0o111)
+            self.log("Corrected executable permission only on the copied TruWipe payload.")
+
+        if not os.access(executable, os.X_OK):
+            raise BuildError(
+                "TruWipe executable is not executable after isolated copy correction."
             )
 
         self.log(
@@ -426,54 +439,94 @@ class XorgNuitkaBuilder:
             self.log("Legacy Intel Xorg driver is not installed.")
 
     def check_truwipe_dependencies(self):
-        """Run ldd on top-level executable files and report missing libs."""
+        """Validate the ELF executable and bundled native dependencies in the chroot."""
 
         self.progress(90, "Checking TruWipe executable dependencies...")
 
         if not self.truwipe_destination.is_dir():
             raise BuildError("TruWipe destination directory is missing.")
 
-        candidates = []
+        executable = self.truwipe_destination / "TruWipe"
+        if not executable.is_file():
+            raise BuildError("The actual TruWipe ELF executable is missing.")
 
-        for item in self.truwipe_destination.iterdir():
-            if not item.is_file():
-                continue
-
-            if item.name.endswith(".so") or ".so." in item.name:
-                continue
-
-            if os.access(item, os.X_OK):
-                candidates.append(item)
-
-        if not candidates:
-            self.log(
-                "WARNING: No top-level executable candidates found."
+        plugin_root = self.truwipe_destination / "PySide6" / "qt-plugins" / "platforms"
+        if not plugin_root.is_dir():
+            raise BuildError(
+                f"Bundled Qt platform plugin directory is missing: {plugin_root}"
             )
-            return
 
-        for executable in sorted(candidates):
+        expected_plugins = [
+            plugin_root / "libqxcb.so",
+            plugin_root / "libqminimal.so",
+            plugin_root / "libqoffscreen.so",
+        ]
+        missing_plugins = [str(plugin) for plugin in expected_plugins if not plugin.is_file()]
+        if missing_plugins:
+            raise BuildError(
+                "Required Qt platform plugins are missing: " + ", ".join(missing_plugins)
+            )
+        elf_candidates = [executable, *expected_plugins]
+
+        for candidate in sorted(self.truwipe_destination.rglob("*.so")):
+            elf_candidates.append(candidate)
+
+        library_paths = [
+            "/opt/.phoenix/TruWipe",
+            "/opt/.phoenix/TruWipe/xcb_libs",
+            "/opt/.phoenix/TruWipe/PySide6",
+            "/opt/.phoenix/TruWipe/PySide6/Qt/lib",
+        ]
+        library_path = ":".join(
+            path for path in library_paths
+            if (self.chroot_dir / path.lstrip("/")).is_dir()
+        )
+
+        checked = 0
+        missing_dependencies = []
+        ldd_failures = []
+
+        for candidate in sorted(set(elf_candidates), key=str):
+            relative = candidate.relative_to(self.chroot_dir)
             result = self.run_chroot(
-                ["ldd", str(executable)],
+                [
+                    "env",
+                    f"LD_LIBRARY_PATH={library_path}",
+                    "ldd",
+                    "/" + relative.as_posix(),
+                ],
                 check=False,
             )
 
-            missing = [
-                line.strip()
-                for line in result.stdout.splitlines()
-                if "not found" in line
-            ]
-
-            if missing:
-                self.log(
-                    f"WARNING: Missing dependencies for {executable.name}:"
+            if result.returncode != 0:
+                ldd_failures.append(
+                    f"/{relative.as_posix()}: ldd exit {result.returncode}"
                 )
+                continue
 
-                for item in missing:
-                    self.log(f"  {item}")
-            else:
-                self.log(
-                    f"Dependency check completed: {executable.name}"
-                )
+            for line in result.stdout.splitlines():
+                if "not found" in line:
+                    missing_dependencies.append(
+                        f"/{relative.as_posix()}: {line.strip()}"
+                    )
+
+            checked += 1
+
+        if ldd_failures:
+            raise BuildError(
+                "ldd could not validate one or more TruWipe ELF dependencies:\n"
+                + "\n".join(ldd_failures)
+            )
+
+        if missing_dependencies:
+            raise BuildError(
+                "Missing TruWipe or bundled Python/Qt libraries:\n"
+                + "\n".join(sorted(set(missing_dependencies)))
+            )
+
+        self.log(
+            f"TruWipe dependency validation passed for {checked} ELF files."
+        )
 
     def clean_apt_cache(self):
         self.progress(96, "Cleaning package cache...")
@@ -503,7 +556,6 @@ class XorgNuitkaBuilder:
 
         self.copy_truwipe_build()
         self.enable_universe_repository()
-        self.remove_i386_architecture()
         self.update_package_lists()
 
         compositor = self.select_compositor()
@@ -511,7 +563,6 @@ class XorgNuitkaBuilder:
 
         self.verify_storage_utilities()
         self.configure_smartd()
-        self.check_legacy_intel_driver()
         self.check_truwipe_dependencies()
         self.clean_apt_cache()
 
