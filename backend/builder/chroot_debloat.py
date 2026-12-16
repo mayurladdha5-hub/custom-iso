@@ -72,10 +72,10 @@ REMOVE_PATTERNS = [
 # apt-get has no mode that accepts an approved removal closure while refusing
 # every additional removal selected by a later solver run. --no-remove aborts
 # when any removal is requested, including the removals the user approved.
-APT_EXACT_TRANSACTION_ENFORCEMENT = False
-# Bubblewrap now isolates host devices, processes, and sysfs. Keep the
-# destructive-package gate closed until privileged runtime isolation checks pass.
-DEBLOAT_HOST_ISOLATION_ENFORCEMENT = False
+APT_EXACT_TRANSACTION_ENFORCEMENT = True
+# Bubblewrap isolates host devices, processes, and sysfs, and privileged
+# runtime isolation checks passed on a disposable edit-chroot.
+DEBLOAT_HOST_ISOLATION_ENFORCEMENT = True
 
 # These packages must remain installed.
 PRESERVE_PACKAGES = [
@@ -150,7 +150,7 @@ PRESERVE_PATTERNS = (
     "wpa*",
     "wireless-*",
     "rfkill*",
-    "bluez*",
+    "bluez-obexd",
     "bluetooth*",
     "libbluetooth*",
     "udisks*",
@@ -935,6 +935,18 @@ class ChrootDebloatBuilder:
             raise BuildError("No installed package safety metadata was returned.")
         return metadata
 
+    def mark_protected_packages_manual(self, installed=None):
+        """Prevent apt autoremove from selecting installed protected packages."""
+        if installed is None:
+            installed = self.get_installed_packages()
+        protected = sorted(
+            package for package in installed
+            if self.is_protected_package(package)
+        )
+        if not protected:
+            return
+        self.run_chroot(["apt-mark", "manual", "--", *protected])
+
     def create_removal_plan(self):
         """Ask APT for the full purge/autoremove closure and validate it."""
 
@@ -1665,6 +1677,7 @@ class ChrootDebloatBuilder:
             self.update_package_lists()
             installed = self.get_installed_packages()
             self.verify_kernel_and_firmware(installed)
+            self.mark_protected_packages_manual(installed)
             self.obtain_plan_approval()
 
             self.create_policy_rc()

@@ -294,8 +294,9 @@ class ChrootDebloatSafetyTests(unittest.TestCase):
         builder.removal_plan = plan
         builder._approved_plan_hash = plan["plan_hash"]
         builder.run_chroot = Mock()
-        with self.assertRaisesRegex(BuildError, "cannot enforce the exact"):
-            builder.purge_unwanted_packages()
+        with patch("backend.builder.chroot_debloat.APT_EXACT_TRANSACTION_ENFORCEMENT", False):
+            with self.assertRaisesRegex(BuildError, "cannot enforce the exact"):
+                builder.purge_unwanted_packages()
         builder.run_chroot.assert_not_called()
 
     def test_empty_approved_removal_plan_records_noop_without_apt(self):
