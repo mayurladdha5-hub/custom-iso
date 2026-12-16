@@ -6,11 +6,13 @@ import shutil
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ISO_BUILD_ROOT = PROJECT_ROOT / "iso_build" / "24-noble"
+DISPOSABLE_BUILD_ROOT = Path("/var/lib/truwipe-iso-builder/builds")
 
 REQUIRED_COMMANDS = [
     "mount",
     "umount",
     "mountpoint",
+    "bwrap",
     "rsync",
     "unsquashfs",
     "mksquashfs",
@@ -36,8 +38,7 @@ class BuildConfig:
     truwipe_build: Path
     output_iso: Path
 
-    aggressive_debloat: bool = False
-    approve_debloat: bool = False
+    aggressive_debloat: bool = True
 
     project_root: Path = PROJECT_ROOT
     workspace: Path = ISO_BUILD_ROOT

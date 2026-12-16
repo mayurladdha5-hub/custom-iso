@@ -45,7 +45,6 @@ def parse_arguments():
 
     parser.add_argument("--cancel-file")
     parser.add_argument("--aggressive-debloat", action="store_true")
-    parser.add_argument("--approve-debloat", action="store_true")
 
     return parser.parse_args()
 
@@ -76,8 +75,7 @@ def main():
         output_iso=Path(args.output_iso),
         project_root=Path(args.project_root),
         workspace=Path(args.workspace),
-        aggressive_debloat=args.aggressive_debloat,
-        approve_debloat=args.approve_debloat,
+        aggressive_debloat=True,
     )
 
     def report_progress(value, message):
@@ -92,6 +90,32 @@ def main():
             message=str(message),
         )
 
+    def request_debloat_approval(plan):
+        if args.cancel_file and Path(args.cancel_file).exists():
+            raise BuildCancelled(
+                "Build cancelled before debloat plan review."
+            )
+        send_event("debloat_plan", **plan)
+        response_line = sys.stdin.readline()
+        if not response_line:
+            raise BuildCancelled(
+                "Debloating was not approved; no package removal was started."
+            )
+        try:
+            response = json.loads(response_line)
+        except json.JSONDecodeError as error:
+            raise RuntimeError("Invalid debloat approval response.") from error
+        if (
+            (args.cancel_file and Path(args.cancel_file).exists())
+            or
+            response.get("approved") is not True
+            or response.get("plan_hash") != plan.get("plan_hash")
+        ):
+            raise BuildCancelled(
+                "Debloating was not approved; no package removal was started."
+            )
+        return response["plan_hash"]
+
     if args.cancel_file and Path(args.cancel_file).exists():
         raise BuildCancelled("Build cancelled before starting.")
 
@@ -100,6 +124,9 @@ def main():
     builder = IsoBuilder(
         config=config,
         progress_callback=report_progress,
+        debloat_approval_callback=(
+            request_debloat_approval
+        ),
     )
 
     result = builder.build()

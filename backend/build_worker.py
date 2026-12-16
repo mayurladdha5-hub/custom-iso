@@ -1,5 +1,4 @@
 import json
-import os
 import shutil
 import subprocess
 import tempfile
@@ -9,12 +8,16 @@ from pathlib import Path
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from backend.config_manager import BuildConfig, validate_config
+from backend.config_manager import (
+    BuildConfig,
+    DISPOSABLE_BUILD_ROOT,
+    validate_config,
+)
 
 
 HELPER_PATH = Path(__file__).resolve().parent / "privileged_build.py"
 
-WORKSPACE_ROOT = Path("/var/lib/truwipe-iso-builder/builds")
+WORKSPACE_ROOT = DISPOSABLE_BUILD_ROOT
 
 
 class BuildWorker(QThread):
@@ -22,6 +25,7 @@ class BuildWorker(QThread):
 
     progress_updated = pyqtSignal(int, str)
     status_updated = pyqtSignal(str)
+    debloat_plan_ready = pyqtSignal(dict)
     build_succeeded = pyqtSignal(str, str, str)
     build_failed = pyqtSignal(str)
     build_cancelled = pyqtSignal(str)
@@ -34,6 +38,7 @@ class BuildWorker(QThread):
         parent=None,
         os_type="Ubuntu (Linux)",
         os_version="24.04.4 LTS",
+        aggressive_debloat=True,
     ):
         super().__init__(parent)
 
@@ -46,6 +51,7 @@ class BuildWorker(QThread):
             source_iso=Path(source_iso),
             truwipe_build=Path(truwipe_build),
             output_iso=Path(output_iso),
+            aggressive_debloat=True if aggressive_debloat is None else bool(aggressive_debloat or True),
             project_root=Path(__file__).resolve().parent.parent,
             workspace=self.workspace_path,
         )
@@ -57,6 +63,8 @@ class BuildWorker(QThread):
         self.error_message = None
         self.process = None
         self.cancel_file = None
+        self.pending_debloat_plan_hash = None
+        self._approval_lock = threading.Lock()
 
     def cancel(self):
         self.request_cancel()
@@ -70,6 +78,28 @@ class BuildWorker(QThread):
                 self.cancel_file.write_text("cancel\n", encoding="utf-8")
             except OSError:
                 pass
+        self.respond_debloat_approval(None)
+
+    def respond_debloat_approval(self, plan_hash):
+        """Return the user's explicit plan-hash approval to the privileged helper."""
+        with self._approval_lock:
+            if self.pending_debloat_plan_hash is None or self.process is None:
+                return None
+            approved = (
+                isinstance(plan_hash, str)
+                and plan_hash == self.pending_debloat_plan_hash
+            )
+            response = {
+                "approved": approved,
+                "plan_hash": plan_hash if approved else None,
+            }
+            try:
+                self.process.stdin.write(json.dumps(response) + "\n")
+                self.process.stdin.flush()
+            except (AttributeError, OSError, BrokenPipeError):
+                return None
+            self.pending_debloat_plan_hash = None
+            return approved
 
     @property
     def cancellation_requested(self):
@@ -86,6 +116,13 @@ class BuildWorker(QThread):
 
         elif event_type == "status":
             self.status_updated.emit(str(event.get("message", "")))
+
+        elif event_type == "debloat_plan":
+            plan_hash = event.get("plan_hash")
+            if isinstance(plan_hash, str):
+                with self._approval_lock:
+                    self.pending_debloat_plan_hash = plan_hash
+                self.debloat_plan_ready.emit(event)
 
         elif event_type == "success":
             self.output_path = Path(event["path"]).resolve()
@@ -140,6 +177,8 @@ class BuildWorker(QThread):
                 "--cancel-file",
                 str(self.cancel_file),
             ]
+            if self.config.aggressive_debloat:
+                command.append("--aggressive-debloat")
 
             self.progress_updated.emit(
                 0,
@@ -150,6 +189,7 @@ class BuildWorker(QThread):
                 command,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                stdin=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
