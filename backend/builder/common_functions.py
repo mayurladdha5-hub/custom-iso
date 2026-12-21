@@ -94,6 +94,7 @@ def run_command(
     cwd=None,
     env=None,
     check=True,
+    input_text=None,
 ):
     """
     Execute a native Linux command without using a shell.
@@ -116,6 +117,35 @@ def run_command(
         logger.info("Executing: %s", " ".join(command))
 
     try:
+        if input_text is not None:
+            process = subprocess.run(
+                command,
+                cwd=str(cwd) if cwd else None,
+                env=env,
+                input=input_text,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=False,
+            )
+            output_lines = (process.stdout or "").splitlines()
+            if logger:
+                for line in output_lines:
+                    if line:
+                        logger.info("%s", line)
+            result = subprocess.CompletedProcess(
+                args=command,
+                returncode=process.returncode,
+                stdout="\n".join(output_lines),
+                stderr=None,
+            )
+            if check and result.returncode != 0:
+                raise BuildError(
+                    f"Command failed with exit code {result.returncode}: "
+                    f"{command[0]}"
+                )
+            return result
+
         process = subprocess.Popen(
             command,
             cwd=str(cwd) if cwd else None,
@@ -162,6 +192,101 @@ def run_command(
         raise BuildError(
             f"Unable to execute {command[0]}: {error}"
         ) from error
+
+
+def run_isolated_chroot_command(
+    chroot_dir,
+    command,
+    logger=None,
+    check=True,
+    share_network=False,
+    input_text=None,
+):
+    """Run a target-root command without exposing host devices or processes."""
+    root = Path(chroot_dir).resolve()
+    if not root.is_dir() or root.name != "edit-chroot":
+        raise BuildError(
+            "Chroot commands require the dedicated edit-chroot workspace: "
+            f"{root}"
+        )
+
+    command = [str(item) for item in command]
+    if not command:
+        raise BuildError("Cannot execute an empty chroot command.")
+
+    if share_network:
+        if not command or command[0] != "/usr/bin/env":
+            raise BuildError(
+                "Network sharing is limited to APT index and package downloads."
+            )
+        command_index = 1
+        while (
+            command_index < len(command)
+            and "=" in command[command_index]
+        ):
+            command_index += 1
+        executable = (
+            Path(command[command_index]).name
+            if command_index < len(command)
+            else ""
+        )
+        apt_arguments = command[command_index + 1:]
+        is_index_update = apt_arguments == ["update"]
+        is_package_download = (
+            apt_arguments[:1] == ["--download-only"]
+            and "install" in apt_arguments
+            and "--no-download" not in apt_arguments
+        )
+        if executable != "apt-get" or not (
+            is_index_update or is_package_download
+        ):
+            raise BuildError(
+                "Network sharing is limited to APT index and package downloads."
+            )
+
+    for relative in ("dev", "dev/pts", "proc", "sys"):
+        directory = root / relative
+        if not directory.is_dir() or directory.is_symlink():
+            raise BuildError(
+                f"Required chroot isolation directory is missing: {directory}"
+            )
+        if is_mountpoint(directory):
+            raise BuildError(
+                "Refusing to run a chroot command with a host filesystem "
+                f"mounted at {directory}."
+            )
+
+    isolated_command = [
+        "bwrap",
+        "--die-with-parent",
+        "--new-session",
+        "--unshare-pid",
+        "--unshare-uts",
+        "--unshare-ipc",
+        "--unshare-cgroup-try",
+        "--bind",
+        str(root),
+        "/",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/sys",
+        "--chdir",
+        "/",
+        "--",
+        *command,
+    ]
+    if not share_network:
+        isolated_command.insert(1, "--unshare-net")
+
+    return run_command(
+        isolated_command,
+        logger=logger,
+        check=check,
+        input_text=input_text,
+    )
 
 
 def is_mountpoint(path):
@@ -289,15 +414,9 @@ def unmount_source_iso(mount_point, logger=None):
 
 class ChrootMountManager:
     """
-    Manage special filesystem mounts required inside the chroot.
+    Prepare chroot DNS without exposing host devices or kernel interfaces.
 
-    Mount order:
-        /dev
-        /dev/pts
-        /proc
-        /sys
-
-    Unmount order is reversed.
+    Each chroot command creates its own Bubblewrap PID and mount namespaces.
     """
 
     def __init__(self, chroot_dir, logger=None):
@@ -306,35 +425,6 @@ class ChrootMountManager:
         self.mounted_paths = []
         self.resolv_backup = None
         self.resolv_path = self.chroot_dir / "etc/resolv.conf"
-
-    def _bind_mount(self, source, destination):
-        source = Path(source)
-        destination = Path(destination)
-
-        if not source.exists():
-            raise BuildError(f"Mount source does not exist: {source}")
-
-        if not destination.exists():
-            raise BuildError(
-                f"Chroot mount destination does not exist: {destination}"
-            )
-
-        if is_mountpoint(destination):
-            raise BuildError(
-                f"Chroot destination is already mounted: {destination}"
-            )
-
-        run_command(
-            ["mount", "--bind", str(source), str(destination)],
-            logger=self.logger,
-        )
-
-        self.mounted_paths.append(destination)
-
-        if not is_mountpoint(destination):
-            raise BuildError(
-                f"Could not verify mount: {destination}"
-            )
 
     def _prepare_resolv_conf(self):
         """Temporarily use host DNS while preserving the original chroot entry."""
@@ -418,7 +508,7 @@ class ChrootMountManager:
             self.logger.info("Original chroot resolv.conf restored.")
 
     def mount(self):
-        """Mount required host filesystems inside the chroot."""
+        """Prepare DNS and reject pre-existing host filesystem mounts."""
 
         if not self.chroot_dir.is_dir():
             raise BuildError(
@@ -438,26 +528,26 @@ class ChrootMountManager:
                     f"Required chroot directory missing: {directory}"
                 )
 
+        exposed_mounts = [
+            directory
+            for directory in required_dirs
+            if is_mountpoint(directory)
+        ]
+        if exposed_mounts:
+            raise BuildError(
+                "Refusing to continue with host filesystems mounted in the "
+                "chroot: "
+                + ", ".join(str(path) for path in exposed_mounts)
+            )
+
         try:
             self._prepare_resolv_conf()
 
-            self._bind_mount("/dev", dev)
-            self._bind_mount("/dev/pts", dev_pts)
-
-            run_command(
-                ["mount", "-t", "proc", "proc", str(proc)],
-                logger=self.logger,
-            )
-            self.mounted_paths.append(proc)
-
-            run_command(
-                ["mount", "-t", "sysfs", "sysfs", str(sys)],
-                logger=self.logger,
-            )
-            self.mounted_paths.append(sys)
-
             if self.logger:
-                self.logger.info("Chroot special mounts completed.")
+                self.logger.info(
+                    "Host device, process, and sysfs mounts are not exposed "
+                    "to the chroot."
+                )
 
         except Exception:
             self.unmount()

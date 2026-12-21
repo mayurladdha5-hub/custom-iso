@@ -6,11 +6,13 @@ import shutil
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ISO_BUILD_ROOT = PROJECT_ROOT / "iso_build" / "24-noble"
+DISPOSABLE_BUILD_ROOT = Path("/var/lib/truwipe-iso-builder/builds")
 
 REQUIRED_COMMANDS = [
     "mount",
     "umount",
     "mountpoint",
+    "bwrap",
     "rsync",
     "unsquashfs",
     "mksquashfs",
@@ -36,11 +38,18 @@ class BuildConfig:
     truwipe_build: Path
     output_iso: Path
 
-    aggressive_debloat: bool = False
-    approve_debloat: bool = False
+    aggressive_debloat: bool = True
+    os_version: str = "24.04.4 LTS"
 
     project_root: Path = PROJECT_ROOT
     workspace: Path = ISO_BUILD_ROOT
+
+    @property
+    def is_focal(self):
+        return (
+            str(self.os_version).startswith("20.04")
+            or self.source_iso.name.lower().startswith("ubuntu-20.04")
+        )
 
     def __post_init__(self):
         self.source_iso = Path(self.source_iso).expanduser().resolve()
@@ -96,10 +105,16 @@ def validate_config(config: BuildConfig):
         errors.append("Selected source file must have .iso extension.")
     elif config.source_iso.stat().st_size <= 0:
         errors.append("Selected Ubuntu ISO is empty.")
-    elif config.source_iso.name.lower() != "ubuntu-24.04.4-desktop-amd64.iso":
+    elif not (
+        config.source_iso.name.lower() == "ubuntu-24.04.4-desktop-amd64.iso"
+        or (
+            config.source_iso.name.lower().startswith("ubuntu-20.04")
+            and config.source_iso.name.lower().endswith("-desktop-amd64.iso")
+        )
+    ):
         errors.append(
-            "Expected Ubuntu 24.04.4 Desktop AMD64 ISO named "
-            "ubuntu-24.04.4-desktop-amd64.iso."
+            "Expected Ubuntu 24.04.4 or 20.04 Desktop AMD64 ISO "
+            "(ubuntu-24.04.4-desktop-amd64.iso or ubuntu-20.04*-desktop-amd64.iso)."
         )
 
     # TruWipe build validation

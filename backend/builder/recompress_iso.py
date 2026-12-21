@@ -3,6 +3,9 @@ import os
 import re
 import shlex
 import shutil
+import stat
+import subprocess
+import struct
 import tempfile
 from datetime import datetime
 from pathlib import Path
@@ -13,8 +16,11 @@ from backend.builder.common_functions import (
     require_root,
     require_commands,
     run_command,
+    run_isolated_chroot_command,
 )
 from backend.builder.kiosk_autostart import RECOVERY_USER
+
+MAX_FINAL_ISO_BYTES = 2_000_000_000
 
 
 class RecompressIsoBuilder:
@@ -28,15 +34,30 @@ class RecompressIsoBuilder:
 
     REQUIRED_COMMANDS = [
         "chroot",
+        "bwrap",
         "mksquashfs",
         "unsquashfs",
         "unmkinitramfs",
+        "cpio",
+        "gzip",
         "xorriso",
         "grub-script-check",
         "grub-fstest",
         "fsck.fat",
         "du",
     ]
+
+    @staticmethod
+    def validate_final_iso_size(path):
+        """Apply the strict limit to the complete generated ISO file."""
+        size = Path(path).stat().st_size
+        if size >= MAX_FINAL_ISO_BYTES:
+            raise BuildError(
+                "Generated ISO exceeds the strict size limit: "
+                f"{size:,} bytes; required less than "
+                f"{MAX_FINAL_ISO_BYTES:,} bytes. The ISO was not published."
+            )
+        return size
 
     BOOT_DIRECTORIES = [
         "boot",
@@ -205,19 +226,18 @@ class RecompressIsoBuilder:
     # Chroot command helper
     # ---------------------------------------------------------
 
-    def run_chroot(self, arguments, check=True):
-        command = [
-            "chroot",
-            str(self.chroot_dir),
-            "/usr/bin/env",
-            "DEBIAN_FRONTEND=noninteractive",
-            "LC_ALL=C",
-        ] + [str(item) for item in arguments]
-
-        return run_command(
-            command,
+    def run_chroot(self, arguments, check=True, share_network=False):
+        return run_isolated_chroot_command(
+            self.chroot_dir,
+            [
+                "/usr/bin/env",
+                "DEBIAN_FRONTEND=noninteractive",
+                "LC_ALL=C",
+                *arguments,
+            ],
             logger=self.logger,
             check=check,
+            share_network=share_network,
         )
 
     # ---------------------------------------------------------
@@ -510,6 +530,16 @@ class RecompressIsoBuilder:
             f"{self.staging_dir}"
         )
 
+    def find_uefi_bootloader(self):
+        """Locate EFI/BOOT/BOOTX64.EFI case-insensitively inside staging_dir."""
+        efi_dir = self.staging_dir / "EFI"
+        if not efi_dir.is_dir():
+            return None
+        for path in efi_dir.rglob("*"):
+            if path.is_file() and path.relative_to(self.staging_dir).as_posix().lower() == "efi/boot/bootx64.efi":
+                return path
+        return None
+
     def copy_iso_boot_files(self):
         self.progress(
             76,
@@ -530,15 +560,30 @@ class RecompressIsoBuilder:
                 "Original ISO extraction is missing its casper directory."
             )
 
+        is_focal = getattr(self.config, "is_focal", False)
         source_initrd = source_casper / "initrd"
-        self.primary_casper_layer, self.casper_layer_paths = (
-            self.read_casper_layer_paths(source_initrd)
-        )
+        if is_focal:
+            self.primary_casper_layer = "casper/filesystem.squashfs"
+            self.casper_layer_paths = [self.primary_casper_layer]
+            for name in ("vmlinuz", "initrd"):
+                source = source_casper / name
+                if source.is_file():
+                    shutil.copy2(source, casper / name)
+        else:
+            self.primary_casper_layer = "casper/truwipe.squashfs"
+            self.casper_layer_paths = [self.primary_casper_layer]
 
-        for name in ("vmlinuz", "initrd", "install-sources.yaml"):
-            source = source_casper / name
-            if source.is_file():
-                shutil.copy2(source, casper / name)
+            for name in ("vmlinuz",):
+                source = source_casper / name
+                if source.is_file():
+                    shutil.copy2(source, casper / name)
+
+            if not source_initrd.is_file():
+                raise BuildError(f"Original Casper initrd is missing: {source_initrd}")
+            self.rewrite_initrd_for_single_layer(
+                source_initrd,
+                casper / "initrd",
+            )
 
         for layer_path in self.casper_layer_paths:
             if layer_path == self.primary_casper_layer:
@@ -563,24 +608,210 @@ class RecompressIsoBuilder:
                     dirs_exist_ok=True,
                 )
 
+        # This output is a live-only kiosk, so do not advertise it as an
+        # installable Ubuntu image.
+        installable_marker = self.staging_dir / ".disk/base_installable"
+        if installable_marker.is_file() or installable_marker.is_symlink():
+            installable_marker.unlink()
+
         if not (casper / "vmlinuz").is_file() or not (casper / "initrd").is_file():
             raise BuildError("Original kernel or initrd is missing.")
 
-        required_paths = [
-            self.staging_dir / "boot/grub/i386-pc/eltorito.img",
-            self.staging_dir / "EFI/boot/bootx64.efi",
-        ]
+        if is_focal:
+            bios_candidates = [
+                self.staging_dir / "isolinux/isolinux.bin",
+                self.staging_dir / "boot/grub/i386-pc/eltorito.img",
+            ]
+            if not any(path.exists() for path in bios_candidates):
+                raise BuildError(
+                    "Required Focal BIOS boot loader is missing (expected isolinux/isolinux.bin or boot/grub/i386-pc/eltorito.img)."
+                )
+            if self.find_uefi_bootloader() is None:
+                raise BuildError(
+                    "Required source ISO UEFI boot metadata is missing: EFI/BOOT/BOOTX64.EFI"
+                )
+        else:
+            required_paths = [
+                self.staging_dir / "boot/grub/i386-pc/eltorito.img",
+                self.staging_dir / "EFI/boot/bootx64.efi",
+            ]
 
-        missing = [str(path) for path in required_paths if not path.exists()]
-        if missing:
-            raise BuildError(
-                "Required source ISO boot metadata is missing: "
-                + ", ".join(missing)
-            )
+            missing = [str(path) for path in required_paths if not path.exists()]
+            if missing:
+                raise BuildError(
+                    "Required source ISO boot metadata is missing: "
+                    + ", ".join(missing)
+                )
 
         self.log(
-            "Original BIOS/UEFI boot files and all referenced Casper parent layers are staged."
+            "Original BIOS/UEFI boot files and the single-layer Casper boot configuration are staged."
         )
+
+    @staticmethod
+    def initrd_cpio_prefix_length(data):
+        """Return the byte offset where the compressed main initrd archive begins."""
+
+        offset = 0
+        archive_found = False
+        length = len(data)
+
+        while offset + 110 <= length:
+            while offset < length and data[offset] == 0:
+                offset += 1
+            if offset + 110 > length or data[offset:offset + 6] not in {
+                b"070701",
+                b"070702",
+            }:
+                if not archive_found:
+                    raise BuildError(
+                        "Could not identify the leading CPIO archives in the initrd."
+                    )
+                return offset
+
+            archive_found = True
+            while offset + 110 <= length and data[offset:offset + 6] in {
+                b"070701",
+                b"070702",
+            }:
+                try:
+                    file_size = int(data[offset + 54:offset + 62], 16)
+                    name_size = int(data[offset + 94:offset + 102], 16)
+                except ValueError as error:
+                    raise BuildError("Malformed CPIO header in Casper initrd.") from error
+
+                name_start = offset + 110
+                name_end = name_start + name_size
+                data_start = (name_end + 3) & ~3
+                data_end = data_start + file_size
+                offset = (data_end + 3) & ~3
+                if name_end > length or data_end > length:
+                    raise BuildError("Truncated CPIO archive in Casper initrd.")
+                if data[name_start:name_end].rstrip(b"\0") == b"TRAILER!!!":
+                    break
+
+            while offset < length and data[offset] == 0:
+                offset += 1
+
+        if not archive_found:
+            raise BuildError("The Casper initrd does not start with a CPIO archive.")
+        return offset
+
+    def create_gzip_cpio_archive(self, source_directory, output_path):
+        """Create a gzip-compressed newc archive while retaining file metadata."""
+
+        find_process = subprocess.Popen(
+            ["find", ".", "-print0"],
+            cwd=source_directory,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            cpio_process = subprocess.Popen(
+            [
+                "cpio",
+                "--null",
+                "--create",
+                "--format=newc",
+                "--quiet",
+            ],
+                cwd=source_directory,
+                stdin=find_process.stdout,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            find_process.stdout.close()
+            try:
+                with output_path.open("wb") as compressed_output:
+                    gzip_process = subprocess.Popen(
+                        ["gzip", "-n", "-c"],
+                        stdin=cpio_process.stdout,
+                        stdout=compressed_output,
+                        stderr=subprocess.PIPE,
+                    )
+                    cpio_process.stdout.close()
+                    _, gzip_error = gzip_process.communicate()
+                cpio_error = cpio_process.stderr.read()
+                cpio_status = cpio_process.wait()
+            finally:
+                if cpio_process.poll() is None:
+                    cpio_process.kill()
+                    cpio_process.wait()
+            find_error = find_process.stderr.read()
+            find_status = find_process.wait()
+        finally:
+            if find_process.poll() is None:
+                find_process.kill()
+                find_process.wait()
+
+        if find_status or cpio_status or gzip_process.returncode:
+            diagnostics = b"\n".join(
+                part for part in (find_error, cpio_error, gzip_error) if part
+            ).decode("utf-8", errors="replace")
+            raise BuildError(
+                "Could not rebuild the Casper initrd CPIO archive. "
+                + diagnostics
+            )
+
+    def rewrite_initrd_for_single_layer(self, source_initrd, destination):
+        """Repoint Casper at one complete SquashFS instead of empty parents."""
+
+        with tempfile.TemporaryDirectory(
+            prefix=".single-layer-initrd-",
+            dir=self.build_output,
+        ) as temporary:
+            temporary = Path(temporary)
+            unpacked = temporary / "unpacked"
+            run_command(
+                ["unmkinitramfs", str(source_initrd), str(unpacked)],
+                logger=self.logger,
+            )
+
+            default_configs = list(unpacked.rglob("default-layer.conf"))
+            if len(default_configs) != 1:
+                raise BuildError(
+                    "Expected exactly one Casper default-layer.conf in the initrd."
+                )
+
+            config_file = default_configs[0]
+            config_lines = config_file.read_text(encoding="utf-8").splitlines()
+            rewritten = []
+            assignment_count = 0
+            for line in config_lines:
+                if re.match(r"^\s*LAYERFS_PATH\s*=", line):
+                    rewritten.append("LAYERFS_PATH=truwipe.squashfs")
+                    assignment_count += 1
+                else:
+                    rewritten.append(line)
+            if assignment_count != 1:
+                raise BuildError(
+                    "Expected exactly one LAYERFS_PATH assignment in Casper config."
+                )
+            config_file.write_text("\n".join(rewritten) + "\n", encoding="utf-8")
+
+            main_archive = unpacked / "main"
+            if not main_archive.is_dir():
+                raise BuildError("The main compressed Casper initrd archive is missing.")
+
+            original_data = Path(source_initrd).read_bytes()
+            prefix_length = self.initrd_cpio_prefix_length(original_data)
+            compressed_archive = temporary / "main.cpio.gz"
+            self.create_gzip_cpio_archive(main_archive, compressed_archive)
+
+            destination = Path(destination)
+            with destination.open("wb") as output_file:
+                output_file.write(original_data[:prefix_length])
+                with compressed_archive.open("rb") as archive_file:
+                    shutil.copyfileobj(archive_file, output_file)
+
+            primary, layers = self.read_casper_layer_paths(destination)
+            if primary != "casper/truwipe.squashfs" or layers != [primary]:
+                raise BuildError(
+                    "Rebuilt Casper initrd does not reference exactly one TruWipe layer."
+                )
+
+            self.log(
+                "Rebuilt Casper initrd to reference one complete SquashFS layer."
+            )
 
     def read_casper_layer_paths(self, initrd):
         """Read Casper's configured top layer and its dot-separated parents."""
@@ -735,12 +966,6 @@ class RecompressIsoBuilder:
             "    initrd /casper/initrd\n"
             "}\n"
             "\n"
-            'menuentry "Try or Install Ubuntu" {\n'
-            "    set gfxpayload=keep\n"
-            "    linux /casper/vmlinuz --- quiet splash\n"
-            "    initrd /casper/initrd\n"
-            "}\n"
-            "\n"
             'menuentry "Ubuntu (safe graphics)" {\n'
             "    set gfxpayload=keep\n"
             "    linux /casper/vmlinuz nomodeset --- quiet splash\n"
@@ -840,6 +1065,16 @@ class RecompressIsoBuilder:
     def verify_casper_layers(self):
         """Verify every initrd-referenced layer is present and readable."""
 
+        if getattr(self.config, "is_focal", False):
+            layer = self.staging_dir / self.primary_casper_layer
+            if not layer.is_file():
+                raise BuildError(
+                    f"Focal Casper SquashFS layer is missing: {self.primary_casper_layer}"
+                )
+            self.verify_squashfs(layer)
+            self.log("Focal single-layer casper/filesystem.squashfs verified.")
+            return
+
         initrd = self.staging_dir / "casper/initrd"
         primary_layer, layer_paths = self.read_casper_layer_paths(initrd)
         if primary_layer != self.primary_casper_layer:
@@ -859,44 +1094,58 @@ class RecompressIsoBuilder:
                 self.verify_empty_squashfs(layer)
 
         self.log(
-            f"All {len(layer_paths)} referenced Casper layers are present, "
-            "valid SquashFS files, and parent layers are valid empty Casper layers."
+            f"All {len(layer_paths)} referenced Casper layers are present "
+            "and passed full SquashFS extraction integrity checks."
         )
+
+    @staticmethod
+    def hash_truwipe_payload(root):
+        """Hash every payload path, file, link target, and permission mode."""
+        root = Path(root)
+        try:
+            root_mode = stat.S_IMODE(root.lstat().st_mode)
+        except OSError as error:
+            raise BuildError(
+                f"Cannot inspect TruWipe build directory: {root}: {error}"
+            ) from error
+        if not root.is_dir() or root.is_symlink():
+            raise BuildError(f"TruWipe build directory is missing: {root}")
+
+        entries = {".": ("directory", root_mode)}
+        for path in sorted(root.rglob("*")):
+            relative = path.relative_to(root).as_posix()
+            mode = stat.S_IMODE(path.lstat().st_mode)
+            if path.is_symlink():
+                entries[relative] = ("symlink", os.readlink(path), mode)
+            elif path.is_dir():
+                entries[relative] = ("directory", mode)
+            elif path.is_file():
+                digest = hashlib.sha256()
+                with path.open("rb") as file_handle:
+                    for chunk in iter(
+                        lambda: file_handle.read(4 * 1024 * 1024),
+                        b"",
+                    ):
+                        digest.update(chunk)
+                entries[relative] = ("file", mode, digest.digest())
+            else:
+                raise BuildError(f"Unsupported TruWipe payload entry: {path}")
+        return entries
 
     def verify_truwipe_payload(self):
         """Ensure the complete selected TruWipe build was copied unchanged."""
 
         source = Path(self.config.truwipe_build)
         destination = self.chroot_dir / "opt/.phoenix/TruWipe"
-        if not source.is_dir() or not destination.is_dir():
+        if not destination.is_dir():
             raise BuildError(
                 "The selected TruWipe build or its staged copy is missing."
             )
 
-        def tree_hashes(root):
-            entries = {}
-            for path in sorted(root.rglob("*")):
-                relative = path.relative_to(root).as_posix()
-                if path.is_symlink():
-                    entries[relative] = ("symlink", os.readlink(path))
-                elif path.is_dir():
-                    entries[relative] = ("directory",)
-                elif path.is_file():
-                    digest = hashlib.sha256()
-                    with path.open("rb") as file_handle:
-                        for chunk in iter(
-                            lambda: file_handle.read(4 * 1024 * 1024),
-                            b"",
-                        ):
-                            digest.update(chunk)
-                    entries[relative] = ("file", digest.digest())
-                else:
-                    raise BuildError(
-                        f"Unsupported TruWipe payload entry: {path}"
-                    )
-            return entries
-
-        if tree_hashes(source) != tree_hashes(destination):
+        if (
+            self.hash_truwipe_payload(source)
+            != self.hash_truwipe_payload(destination)
+        ):
             raise BuildError(
                 "The staged TruWipe payload does not exactly match the "
                 "selected build folder."
@@ -1210,12 +1459,26 @@ class RecompressIsoBuilder:
         grub_config = self.staging_dir / "boot/grub/grub.cfg"
         kernel = self.staging_dir / "casper/vmlinuz"
         initrd = self.staging_dir / "casper/initrd"
+        is_focal = getattr(self.config, "is_focal", False)
         bios_loader = (
             self.staging_dir / "boot/grub/i386-pc/eltorito.img"
         )
-        uefi_loader = self.staging_dir / "EFI/boot/bootx64.efi"
-        required = (grub_config, kernel, initrd, bios_loader, uefi_loader)
+        isolinux_loader = self.staging_dir / "isolinux/isolinux.bin"
+        uefi_loader = (
+            self.find_uefi_bootloader()
+            if is_focal
+            else self.staging_dir / "EFI/boot/bootx64.efi"
+        )
+        required = (
+            (grub_config, kernel, initrd)
+            if is_focal
+            else (grub_config, kernel, initrd, bios_loader, uefi_loader)
+        )
         missing = [str(path) for path in required if not path.is_file()]
+        if is_focal and uefi_loader is None:
+            missing.append(str(self.staging_dir / "EFI/BOOT/BOOTX64.EFI"))
+        if is_focal and not (bios_loader.is_file() or isolinux_loader.is_file()):
+            missing.append(str(isolinux_loader))
         if missing:
             raise BuildError(
                 "Staged BIOS/UEFI boot files are missing: "
@@ -1547,19 +1810,21 @@ class RecompressIsoBuilder:
             filtered.append(argument)
             index += 1
 
-        required = [
-            "-b",
-            "-e",
-            "-c",
-            "-append_partition",
-            "--grub2-mbr",
-        ]
+        is_focal = getattr(self.config, "is_focal", False)
+        required = (
+            ["-b", "-e", "-c"]
+            if is_focal
+            else ["-b", "-e", "-c", "-append_partition", "--grub2-mbr"]
+        )
 
         for option in required:
             if option not in filtered:
                 raise BuildError(
                     f"Original ISO boot metadata is incomplete: {option}"
                 )
+
+        if is_focal:
+            return filtered
 
         try:
             bios_position = filtered.index("-b")
@@ -1642,6 +1907,8 @@ class RecompressIsoBuilder:
                     "xorriso did not produce a valid output file."
                 )
 
+            self.validate_final_iso_size(temporary_output)
+
             # Verify that xorriso can read the generated ISO and its
             # El Torito metadata before publishing the final filename.
             verification = run_command(
@@ -1670,12 +1937,12 @@ class RecompressIsoBuilder:
                         ) from error
 
             # Both BIOS and UEFI boot entries must exist.
-            required_boot_options = [
-                "-b",
-                "-e",
-                "-append_partition",
-                "--grub2-mbr",
-            ]
+            is_focal = getattr(self.config, "is_focal", False)
+            required_boot_options = (
+                ["-b", "-e"]
+                if is_focal
+                else ["-b", "-e", "-append_partition", "--grub2-mbr"]
+            )
 
             missing_options = [
                 option
@@ -1691,105 +1958,106 @@ class RecompressIsoBuilder:
 
             self.verify_iso_grub_configuration(temporary_output)
 
-            def option_value(option):
-                try:
-                    position = verified_arguments.index(option)
-                    return verified_arguments[position + 1]
-                except (ValueError, IndexError) as error:
-                    raise BuildError(
-                        f"Generated ISO boot report has no value for {option}."
-                    ) from error
+            if not is_focal:
+                def option_value(option):
+                    try:
+                        position = verified_arguments.index(option)
+                        return verified_arguments[position + 1]
+                    except (ValueError, IndexError) as error:
+                        raise BuildError(
+                            f"Generated ISO boot report has no value for {option}."
+                        ) from error
 
-            bios_path = option_value("-b")
-            efi_path = option_value("-e")
-            append_position = verified_arguments.index("-append_partition")
-            if (
-                bios_path != "/boot/grub/i386-pc/eltorito.img"
-                or not (self.staging_dir / bios_path.lstrip("/")).is_file()
-                or not efi_path.startswith("--interval:appended_partition_2")
-                or len(verified_arguments) <= append_position + 3
-                or verified_arguments[append_position + 1] != "2"
-            ):
-                raise BuildError(
-                    "Generated ISO BIOS/UEFI entries do not reference the "
-                    "staged BIOS image and appended EFI partition 2."
-                )
-
-            with tempfile.TemporaryDirectory(
-                prefix=".iso-boot-image-check-",
-                dir=self.build_output,
-            ) as boot_images_dir:
-                run_command(
-                    [
-                        "xorriso",
-                        "-osirrox",
-                        "on",
-                        "-indev",
-                        str(temporary_output),
-                        "-extract_boot_images",
-                        boot_images_dir,
-                    ],
-                    logger=self.logger,
-                )
-
-                extracted = Path(boot_images_dir)
-                bios_image = extracted / "eltorito_img1_bios.img"
-                efi_partition = extracted / "gpt_part2_efi.img"
-                efi_boot_image = extracted / "eltorito_img2_uefi.img"
-                required_images = (
-                    bios_image,
-                    efi_partition,
-                    efi_boot_image,
-                    extracted / "mbr_code_grub2.img",
-                )
-                missing_images = [
-                    str(image.name)
-                    for image in required_images
-                    if not image.is_file() or image.stat().st_size == 0
-                ]
-                if missing_images:
-                    raise BuildError(
-                        "xorriso could not extract valid BIOS/UEFI boot data: "
-                        + ", ".join(missing_images)
-                    )
-
+                bios_path = option_value("-b")
+                efi_path = option_value("-e")
+                append_position = verified_arguments.index("-append_partition")
                 if (
-                    hashlib.sha256(efi_partition.read_bytes()).digest()
-                    != hashlib.sha256(efi_boot_image.read_bytes()).digest()
+                    bios_path != "/boot/grub/i386-pc/eltorito.img"
+                    or not (self.staging_dir / bios_path.lstrip("/")).is_file()
+                    or not efi_path.startswith("--interval:appended_partition_2")
+                    or len(verified_arguments) <= append_position + 3
+                    or verified_arguments[append_position + 1] != "2"
                 ):
                     raise BuildError(
-                        "The UEFI El Torito image does not match appended GPT "
-                        "partition 2."
+                        "Generated ISO BIOS/UEFI entries do not reference the "
+                        "staged BIOS image and appended EFI partition 2."
                     )
 
-                efi_files = run_command(
-                    [
-                        "grub-fstest",
-                        str(efi_partition),
-                        "ls",
-                        "/EFI/BOOT",
-                    ],
-                    logger=self.logger,
-                )
-                efi_file_names = {
-                    name.lower()
-                    for name in efi_files.stdout.split()
-                }
-                if not {"bootx64.efi", "grubx64.efi"}.issubset(efi_file_names):
-                    raise BuildError(
-                        "The appended UEFI FAT image is missing BOOTX64.EFI "
-                        "or GRUBX64.EFI."
+                with tempfile.TemporaryDirectory(
+                    prefix=".iso-boot-image-check-",
+                    dir=self.build_output,
+                ) as boot_images_dir:
+                    run_command(
+                        [
+                            "xorriso",
+                            "-osirrox",
+                            "on",
+                            "-indev",
+                            str(temporary_output),
+                            "-extract_boot_images",
+                            boot_images_dir,
+                        ],
+                        logger=self.logger,
                     )
 
-                fat_check = run_command(
-                    ["fsck.fat", "-n", str(efi_partition)],
-                    logger=self.logger,
-                    check=False,
-                )
-                if fat_check.returncode != 0:
-                    raise BuildError(
-                        "The appended UEFI FAT image failed fsck.fat validation."
+                    extracted = Path(boot_images_dir)
+                    bios_image = extracted / "eltorito_img1_bios.img"
+                    efi_partition = extracted / "gpt_part2_efi.img"
+                    efi_boot_image = extracted / "eltorito_img2_uefi.img"
+                    required_images = (
+                        bios_image,
+                        efi_partition,
+                        efi_boot_image,
+                        extracted / "mbr_code_grub2.img",
                     )
+                    missing_images = [
+                        str(image.name)
+                        for image in required_images
+                        if not image.is_file() or image.stat().st_size == 0
+                    ]
+                    if missing_images:
+                        raise BuildError(
+                            "xorriso could not extract valid BIOS/UEFI boot data: "
+                            + ", ".join(missing_images)
+                        )
+
+                    if (
+                        hashlib.sha256(efi_partition.read_bytes()).digest()
+                        != hashlib.sha256(efi_boot_image.read_bytes()).digest()
+                    ):
+                        raise BuildError(
+                            "The UEFI El Torito image does not match appended GPT "
+                            "partition 2."
+                        )
+
+                    efi_files = run_command(
+                        [
+                            "grub-fstest",
+                            str(efi_partition),
+                            "ls",
+                            "/EFI/BOOT",
+                        ],
+                        logger=self.logger,
+                    )
+                    efi_file_names = {
+                        name.lower()
+                        for name in efi_files.stdout.split()
+                    }
+                    if not {"bootx64.efi", "grubx64.efi"}.issubset(efi_file_names):
+                        raise BuildError(
+                            "The appended UEFI FAT image is missing BOOTX64.EFI "
+                            "or GRUBX64.EFI."
+                        )
+
+                    fat_check = run_command(
+                        ["fsck.fat", "-n", str(efi_partition)],
+                        logger=self.logger,
+                        check=False,
+                    )
+                    if fat_check.returncode != 0:
+                        raise BuildError(
+                            "The appended UEFI FAT image failed fsck.fat validation."
+                        )
 
             self.log(
                 "Generated ISO BIOS image path, GRUB2 MBR, appended EFI "

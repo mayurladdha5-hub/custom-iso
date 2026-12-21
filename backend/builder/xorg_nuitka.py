@@ -7,6 +7,7 @@ from backend.builder.common_functions import (
     is_mountpoint,
     require_root,
     run_command,
+    run_isolated_chroot_command,
 )
 
 
@@ -23,9 +24,14 @@ XORG_PACKAGES = [
     "curl",
     "ca-certificates",
     "libxcb-cursor0",
-    "libxcb-cursor0",
     "libqt6opengl6t64",
 ]
+
+
+def xorg_packages_for_config(config):
+    if getattr(config, "is_focal", False):
+        return [pkg for pkg in XORG_PACKAGES if pkg != "libqt6opengl6t64"]
+    return list(XORG_PACKAGES)
 
 STORAGE_PACKAGES = [
     "nvme-cli",
@@ -61,24 +67,23 @@ class XorgNuitkaBuilder:
         if self.progress_callback:
             self.progress_callback(value, message)
 
-    def run_chroot(self, arguments, check=True):
+    def run_chroot(self, arguments, check=True, share_network=False):
         """
         Execute a native command inside the target Ubuntu filesystem.
         No shell scripts are executed.
         """
 
-        command = [
-            "chroot",
-            str(self.chroot_dir),
-            "/usr/bin/env",
-            "DEBIAN_FRONTEND=noninteractive",
-            "LC_ALL=C",
-        ] + [str(item) for item in arguments]
-
-        return run_command(
-            command,
+        return run_isolated_chroot_command(
+            self.chroot_dir,
+            [
+                "/usr/bin/env",
+                "DEBIAN_FRONTEND=noninteractive",
+                "LC_ALL=C",
+                *arguments,
+            ],
             logger=self.logger,
             check=check,
+            share_network=share_network,
         )
 
     def validate_environment(self):
@@ -112,9 +117,9 @@ class XorgNuitkaBuilder:
         ]
 
         for mount_path in mount_paths:
-            if not is_mountpoint(mount_path):
+            if is_mountpoint(mount_path):
                 raise BuildError(
-                    f"Required chroot filesystem is not mounted: "
+                    f"Host filesystem is unexpectedly mounted in the chroot: "
                     f"{mount_path}"
                 )
 
@@ -292,7 +297,7 @@ class XorgNuitkaBuilder:
             self.log("Universe repository was already enabled.")
 
     def remove_i386_architecture(self):
-        """Remove foreign i386 architecture if it is configured."""
+        """Drop i386 metadata only after no installed i386 packages remain."""
 
         self.progress(25, "Checking foreign CPU architectures...")
 
@@ -310,12 +315,55 @@ class XorgNuitkaBuilder:
             self.log("i386 architecture is not configured.")
             return
 
-        self.log("Removing installed i386 packages...")
-
-        self.run_chroot(
-            ["apt-get", "purge", "-y", "*:i386"],
-            check=False,
-        )
+        if getattr(self.config, "aggressive_debloat", False):
+            remaining = self.run_chroot(
+                [
+                    "dpkg-query",
+                    "-W",
+                    "-f=${binary:Package}\t${db:Status-Status}\n",
+                ]
+            )
+            remaining_i386 = sorted(
+                package
+                for package, status in (
+                    line.split("\t", 1)
+                    for line in remaining.stdout.splitlines()
+                    if "\t" in line
+                )
+                if status.strip() == "installed"
+                and package.strip().endswith(":i386")
+            )
+            if remaining_i386:
+                raise BuildError(
+                    "Aggressive debloating's approved APT plan did not remove "
+                    "all installed i386 packages; refusing an unreviewed "
+                    "Phase 3 purge: " + ", ".join(remaining_i386)
+                )
+        else:
+            remaining = self.run_chroot(
+                [
+                    "dpkg-query",
+                    "-W",
+                    "-f=${binary:Package}\t${db:Status-Status}\n",
+                ],
+                check=False,
+            )
+            remaining_i386 = sorted(
+                package
+                for package, status in (
+                    line.split("\t", 1)
+                    for line in remaining.stdout.splitlines()
+                    if "\t" in line
+                )
+                if status.strip() == "installed"
+                and package.strip().endswith(":i386")
+            )
+            if remaining_i386:
+                raise BuildError(
+                    "The legacy Phase 3 i386 purge is disabled. Include these "
+                    "packages in the approved debloat plan: "
+                    + ", ".join(remaining_i386)
+                )
 
         self.run_chroot(
             ["dpkg", "--remove-architecture", "i386"]
@@ -329,7 +377,7 @@ class XorgNuitkaBuilder:
         self.run_chroot([
             "apt-get",
             "update",
-        ])
+        ], share_network=True)
 
     def select_compositor(self):
         """Select picom, or fall back to compton."""
@@ -353,13 +401,27 @@ class XorgNuitkaBuilder:
     def install_packages(self, compositor):
         self.progress(50, "Installing Xorg and kiosk packages...")
 
-        packages = XORG_PACKAGES + [compositor]
+        packages = xorg_packages_for_config(self.config) + [compositor]
 
         self.run_chroot(
             [
                 "apt-get",
+                "--download-only",
                 "install",
                 "--no-install-recommends",
+                "--no-upgrade",
+                "-y",
+            ] + packages,
+            share_network=True,
+        )
+
+        self.run_chroot(
+            [
+                "apt-get",
+                "--no-download",
+                "install",
+                "--no-install-recommends",
+                "--no-upgrade",
                 "-y",
             ] + packages
         )
@@ -369,8 +431,22 @@ class XorgNuitkaBuilder:
         self.run_chroot(
             [
                 "apt-get",
+                "--download-only",
                 "install",
                 "--no-install-recommends",
+                "--no-upgrade",
+                "-y",
+            ] + STORAGE_PACKAGES,
+            share_network=True,
+        )
+
+        self.run_chroot(
+            [
+                "apt-get",
+                "--no-download",
+                "install",
+                "--no-install-recommends",
+                "--no-upgrade",
                 "-y",
             ] + STORAGE_PACKAGES
         )
@@ -414,7 +490,7 @@ class XorgNuitkaBuilder:
         smartd_path.symlink_to("/dev/null")
 
     def check_legacy_intel_driver(self):
-        """Remove the legacy Intel Xorg driver if installed."""
+        """Refuse to remove a driver outside the approved package plan."""
 
         self.progress(85, "Checking legacy Intel graphics driver...")
 
@@ -429,12 +505,10 @@ class XorgNuitkaBuilder:
         )
 
         if "install ok installed" in result.stdout:
-            self.run_chroot([
-                "apt-get",
-                "purge",
-                "-y",
-                "xserver-xorg-video-intel",
-            ])
+            raise BuildError(
+                "Automatic removal of xserver-xorg-video-intel is disabled. "
+                "Review it through the approved debloat plan if removal is needed."
+            )
         else:
             self.log("Legacy Intel Xorg driver is not installed.")
 
@@ -468,7 +542,10 @@ class XorgNuitkaBuilder:
             )
         elf_candidates = [executable, *expected_plugins]
 
+        is_focal = getattr(self.config, "is_focal", False)
         for candidate in sorted(self.truwipe_destination.rglob("*.so")):
+            if is_focal and "egldeviceintegrations" in candidate.parts:
+                continue
             elf_candidates.append(candidate)
 
         library_paths = [

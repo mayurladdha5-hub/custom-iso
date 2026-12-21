@@ -19,3 +19,4 @@ venv/
 # Temporary workspaces
 workspace/
 temp/
+build-output/

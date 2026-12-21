@@ -6,6 +6,9 @@
 
 set -euo pipefail
 
+echo "Legacy kiosk payload is disabled outside the gated Python workflow." >&2
+exit 78
+
 export DEBIAN_FRONTEND=noninteractive
 export LC_ALL=C
 

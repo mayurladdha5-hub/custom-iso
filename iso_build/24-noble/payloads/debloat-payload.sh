@@ -7,6 +7,9 @@
 
 set -euo pipefail
 
+echo "Legacy debloat payload is disabled. It must not execute APT outside the gated Python workflow." >&2
+exit 78
+
 export DEBIAN_FRONTEND=noninteractive
 export LC_ALL=C
 

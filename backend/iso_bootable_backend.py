@@ -47,7 +47,10 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QComboBox,
     QProgressBar,
-    QMessageBox
+    QMessageBox,
+    QCheckBox,
+    QDialog,
+    QPlainTextEdit,
 )
 
 
@@ -486,6 +489,17 @@ class IsoBootableWindow(QMainWindow, Ui_MainWindow):
         main_layout.addWidget(self.label_customOutput)
         main_layout.addLayout(self.outputPathLayout)
 
+        self.aggressiveDebloatCheck = QCheckBox(
+            "Optimize Ubuntu by removing selected packages"
+        )
+        self.aggressiveDebloatCheck.setObjectName("aggressiveDebloatCheck")
+        self.aggressiveDebloatCheck.setChecked(False)
+        self.aggressiveDebloatCheck.setToolTip(
+            "When enabled, APT will first generate a removal plan. "
+            "No packages are removed until you review and approve that plan."
+        )
+        main_layout.addWidget(self.aggressiveDebloatCheck)
+
         # Workspace controls
         self.customCleanupButton = QPushButton("Cleanup Workspace")
         self.customCleanupButton.setObjectName("customCleanupButton")
@@ -572,7 +586,7 @@ class IsoBootableWindow(QMainWindow, Ui_MainWindow):
         default_dir = PROJECT_ROOT / "iso_build" / "24-noble" / "iso"
         file_path, _ = QFileDialog.getOpenFileName(
             self,
-            "Select Ubuntu 24.04.4 Desktop ISO",
+            "Select Ubuntu 24.04.4 or 20.04 Desktop ISO",
             str(default_dir),
             "ISO Files (*.iso)",
         )
@@ -584,6 +598,11 @@ class IsoBootableWindow(QMainWindow, Ui_MainWindow):
                 return
             self.selected_custom_iso = str(path)
             self.customIsoPath.setText(str(path))
+            if path.name.lower().startswith("ubuntu-20.04"):
+                self.selected_os_version = "20.04 LTS"
+            else:
+                self.selected_os_version = "24.04.4 LTS"
+            self.customOsVersion.setText(self.selected_os_version)
 
     def browse_truwipe_build(self):
         if self.custom_build_running:
@@ -620,8 +639,9 @@ class IsoBootableWindow(QMainWindow, Ui_MainWindow):
         source_iso = Path(source_text) if source_text else None
         output_dir = PROJECT_ROOT / "output"
 
+        iso_tag = "20.04" if (source_iso and source_iso.name.lower().startswith("ubuntu-20.04")) else "24.04.4"
         default_output = (
-            output_dir / "TruWipe-Ubuntu-24.04.4-amd64-bootfix.iso"
+            output_dir / f"TruWipe-Ubuntu-{iso_tag}-amd64-bootfix.iso"
         )
 
         file_path, _ = QFileDialog.getSaveFileName(
@@ -896,15 +916,20 @@ class IsoBootableWindow(QMainWindow, Ui_MainWindow):
 
         # Strict target compatibility check. Do not let an incompatible release
         # proceed merely because of an editable or misleading filename.
-        expected_name = "ubuntu-24.04.4-desktop-amd64.iso"
-        if iso.name.lower() != expected_name:
+        iso_name = iso.name.lower()
+        is_noble = iso_name == "ubuntu-24.04.4-desktop-amd64.iso"
+        is_focal = iso_name.startswith("ubuntu-20.04") and iso_name.endswith("-desktop-amd64.iso")
+        if not (is_noble or is_focal):
             QMessageBox.warning(
                 self,
                 "Unsupported Ubuntu ISO",
-                "This builder supports only Ubuntu 24.04.4 Desktop AMD64.\n\n"
-                f"Expected file: {expected_name}\nSelected file: {iso.name}",
+                "This builder supports Ubuntu 24.04.4 or Ubuntu 20.04 Desktop AMD64.\n\n"
+                f"Selected file: {iso.name}",
             )
             return
+
+        self.selected_os_version = "20.04 LTS" if is_focal else "24.04.4 LTS"
+        self.customOsVersion.setText(self.selected_os_version)
 
         try:
             inspection = subprocess.run(
@@ -914,20 +939,30 @@ class IsoBootableWindow(QMainWindow, Ui_MainWindow):
                 timeout=180,
             )
             listing = (inspection.stdout or "") + "\n" + (inspection.stderr or "")
-            required_layers = (
-                "minimal.squashfs",
-                "minimal.standard.squashfs",
-                "minimal.standard.live.squashfs",
-            )
-            missing_layers = [name for name in required_layers if name not in listing]
-            if inspection.returncode != 0 or missing_layers:
-                QMessageBox.warning(
-                    self,
-                    "Incompatible Ubuntu ISO",
-                    "The selected ISO is not a compatible Ubuntu 24.04.4 Desktop AMD64 layered ISO.\n\n"
-                    + (f"Missing Casper layers: {', '.join(missing_layers)}" if missing_layers else "Could not inspect the ISO with xorriso."),
+            if is_focal:
+                if inspection.returncode != 0 or "filesystem.squashfs" not in listing:
+                    QMessageBox.warning(
+                        self,
+                        "Incompatible Ubuntu ISO",
+                        "The selected ISO is not a compatible Ubuntu 20.04 Desktop AMD64 classic Casper ISO "
+                        "(missing casper/filesystem.squashfs).",
+                    )
+                    return
+            else:
+                required_layers = (
+                    "minimal.squashfs",
+                    "minimal.standard.squashfs",
+                    "minimal.standard.live.squashfs",
                 )
-                return
+                missing_layers = [name for name in required_layers if name not in listing]
+                if inspection.returncode != 0 or missing_layers:
+                    QMessageBox.warning(
+                        self,
+                        "Incompatible Ubuntu ISO",
+                        "The selected ISO is not a compatible Ubuntu 24.04.4 Desktop AMD64 layered ISO.\n\n"
+                        + (f"Missing Casper layers: {', '.join(missing_layers)}" if missing_layers else "Could not inspect the ISO with xorriso."),
+                    )
+                    return
         except (OSError, subprocess.TimeoutExpired) as error:
             QMessageBox.critical(self, "ISO Validation Failed", f"Could not inspect the source ISO:\n{error}")
             return
@@ -959,9 +994,18 @@ class IsoBootableWindow(QMainWindow, Ui_MainWindow):
             iso,
             build,
             output,
+            self.aggressiveDebloatCheck.isChecked(),
         )
 
-    def start_custom_iso_build(self, os_type, version, iso, build, output):
+    def start_custom_iso_build(
+        self,
+        os_type,
+        version,
+        iso,
+        build,
+        output,
+        aggressive_debloat=False,
+    ):
         """Apply the running UI state and start the existing Python builder worker."""
         if self.custom_build_running:
             return
@@ -979,11 +1023,27 @@ class IsoBootableWindow(QMainWindow, Ui_MainWindow):
         self.customOutputBrowse.setEnabled(False)
         self.customOsType.setEnabled(False)
         self.customOsVersion.setEnabled(False)
+        self.aggressiveDebloatCheck.setEnabled(False)
         self.customCleanupButton.setEnabled(False)
 
-        self.start_build_worker(iso, build, output, os_type, version)
+        self.start_build_worker(
+            iso,
+            build,
+            output,
+            os_type,
+            version,
+            aggressive_debloat,
+        )
 
-    def start_build_worker(self, iso, build, output, os_type="Ubuntu (Linux)", version="24.04.4 LTS"):
+    def start_build_worker(
+        self,
+        iso,
+        build,
+        output,
+        os_type="Ubuntu (Linux)",
+        version="24.04.4 LTS",
+        aggressive_debloat=False,
+    ):
         """Start BuildWorker, which launches the existing privileged IsoBuilder pipeline."""
         if self.custom_worker is not None:
             return
@@ -995,6 +1055,7 @@ class IsoBootableWindow(QMainWindow, Ui_MainWindow):
             parent=self,
             os_type=os_type,
             os_version=version,
+            aggressive_debloat=aggressive_debloat,
         )
 
         self.custom_worker.progress_updated.connect(
@@ -1002,6 +1063,9 @@ class IsoBootableWindow(QMainWindow, Ui_MainWindow):
         )
         self.custom_worker.status_updated.connect(
             self.handle_custom_build_status
+        )
+        self.custom_worker.debloat_plan_ready.connect(
+            self.handle_debloat_plan
         )
         self.custom_worker.build_succeeded.connect(
             self.handle_custom_build_success
@@ -1016,6 +1080,89 @@ class IsoBootableWindow(QMainWindow, Ui_MainWindow):
             self.custom_worker_finished
         )
         self.custom_worker.start()
+
+    def handle_debloat_plan(self, plan):
+        packages = plan.get("removal_packages", [])
+        installations = plan.get("installation_packages", [])
+        selected = plan.get("selected_packages", [])
+        savings_kib = int(plan.get("estimated_savings_kib", 0))
+        safe_to_execute = plan.get("safe_to_execute") is True
+        lines = [
+            "Initial selected packages:",
+            *(f"  {package}" for package in selected),
+            "",
+            "Complete APT purge/autoremove closure:",
+            *(f"  {package}" for package in packages),
+            "",
+            "Packages APT would install:",
+            *(f"  {package}" for package in installations),
+            *("  (none)" for _ in [None] if not installations),
+            "",
+            "Selected candidates retained by protection:",
+            *(
+                f"  {package}"
+                for package in plan.get("protected_candidates", [])
+            ),
+            "",
+            "Essential package check: " + str(plan.get("essential_check")),
+            "Protected package check: " + str(plan.get("protected_check")),
+            "Essential packages in removal set: "
+            + (", ".join(plan.get("essential_removals", [])) or "(none)"),
+            "Protected packages in removal set: "
+            + (", ".join(plan.get("protected_removals", [])) or "(none)"),
+            f"Estimated installed-size savings: {savings_kib:,} KiB "
+            f"({savings_kib / 1024:.1f} MiB)",
+            "",
+            "Plan SHA-256: " + str(plan.get("plan_hash", "")),
+        ]
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Review APT Package Removal Plan")
+        dialog.resize(700, 620)
+        layout = QVBoxLayout(dialog)
+        explanation = QLabel(
+            "APT has completed a simulation. Review the exact removal set "
+            "below. No packages have been removed."
+            if safe_to_execute
+            else "APT's simulated transaction includes unsafe or unsupported "
+            "package actions. No package removal can be approved or executed."
+        )
+        explanation.setWordWrap(True)
+        layout.addWidget(explanation)
+
+        details = QPlainTextEdit(dialog)
+        details.setReadOnly(True)
+        details.setPlainText("\n".join(lines))
+        layout.addWidget(details, 1)
+
+        confirmation = QCheckBox(
+            "I reviewed this exact package list and approve its removal."
+        )
+        confirmation.setEnabled(safe_to_execute)
+        layout.addWidget(confirmation)
+
+        buttons = QHBoxLayout()
+        approve_button = QPushButton("Approve Package Removal")
+        approve_button.setEnabled(False)
+        cancel_button = QPushButton("Cancel Build" if safe_to_execute else "Close")
+        buttons.addWidget(approve_button)
+        buttons.addWidget(cancel_button)
+        layout.addLayout(buttons)
+        confirmation.toggled.connect(approve_button.setEnabled)
+        approve_button.clicked.connect(dialog.accept)
+        cancel_button.clicked.connect(dialog.reject)
+
+        approved = dialog.exec() == QDialog.DialogCode.Accepted
+        plan_hash = plan.get("plan_hash") if approved else None
+        if self.custom_worker is not None:
+            response_sent = self.custom_worker.respond_debloat_approval(
+                plan_hash
+            )
+            if response_sent is None:
+                self.customStatus.setText(
+                    "Debloat approval was not sent; the build will stop "
+                    "without package removal."
+                )
 
     def handle_custom_build_progress(self, value, message=""):
         self.customProgress.setValue(max(0, min(100, int(value))))
@@ -1087,6 +1234,7 @@ class IsoBootableWindow(QMainWindow, Ui_MainWindow):
 
         self.customOsType.setCurrentIndex(0)
         self.customOsVersion.setText("24.04.4 LTS")
+        self.aggressiveDebloatCheck.setChecked(False)
 
         self.truwipeBuildPath.clear()
         self.customIsoPath.clear()
@@ -1132,6 +1280,7 @@ class IsoBootableWindow(QMainWindow, Ui_MainWindow):
 
         self.customOsType.setEnabled(True)
         self.customOsVersion.setEnabled(True)
+        self.aggressiveDebloatCheck.setEnabled(True)
 
         self.customCleanupButton.setEnabled(True)
 

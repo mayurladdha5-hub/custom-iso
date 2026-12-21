@@ -36,6 +36,9 @@
 
 set -euo pipefail
 
+echo "Legacy ISO build is disabled: it bypasses Python safety gates and may modify or overwrite protected build inputs." >&2
+exit 78
+
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NOBLE_ROOT="$PROJECT_ROOT/24-noble"
 

@@ -7,6 +7,7 @@ from backend.builder.common_functions import (
     is_mountpoint,
     require_root,
     run_command,
+    run_isolated_chroot_command,
 )
 
 
@@ -47,21 +48,27 @@ class KioskAutostartBuilder:
         if self.progress_callback:
             self.progress_callback(value, message)
 
-    def run_chroot(self, arguments, check=True):
+    def run_chroot(
+        self,
+        arguments,
+        check=True,
+        share_network=False,
+        input_text=None,
+    ):
         """Execute a native command inside the target Ubuntu filesystem."""
 
-        command = [
-            "chroot",
-            str(self.chroot_dir),
-            "/usr/bin/env",
-            "DEBIAN_FRONTEND=noninteractive",
-            "LC_ALL=C",
-        ] + [str(item) for item in arguments]
-
-        return run_command(
-            command,
+        return run_isolated_chroot_command(
+            self.chroot_dir,
+            [
+                "/usr/bin/env",
+                "DEBIAN_FRONTEND=noninteractive",
+                "LC_ALL=C",
+                *arguments,
+            ],
             logger=self.logger,
             check=check,
+            share_network=share_network,
+            input_text=input_text,
         )
 
     def write_file(self, relative_path, content, mode=0o644):
@@ -143,19 +150,25 @@ class KioskAutostartBuilder:
                 f"Chroot directory does not exist: {self.chroot_dir}"
             )
 
-        required_mounts = [
+        isolation_directories = [
             "dev",
             "dev/pts",
             "proc",
             "sys",
         ]
 
-        for item in required_mounts:
+        for item in isolation_directories:
             mount_path = self.chroot_dir / item
 
-            if not is_mountpoint(mount_path):
+            if not mount_path.is_dir():
                 raise BuildError(
-                    f"Required chroot filesystem is not mounted: {mount_path}"
+                    f"Required chroot isolation directory is missing: "
+                    f"{mount_path}"
+                )
+            if is_mountpoint(mount_path):
+                raise BuildError(
+                    f"Host filesystem is unexpectedly mounted in the chroot: "
+                    f"{mount_path}"
                 )
 
         if not self.truwipe_binary.is_file():
@@ -272,23 +285,11 @@ class KioskAutostartBuilder:
         ])
 
         password = secrets.token_urlsafe(32)
-        try:
-            result = subprocess.run(
-                [
-                    "chroot",
-                    str(self.chroot_dir),
-                    "/usr/sbin/chpasswd",
-                ],
-                input=f"{RECOVERY_USER}:{password}\n",
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-        except OSError as error:
-            raise BuildError(
-                f"Could not set the recovery account password: {error}"
-            ) from error
-
+        result = self.run_chroot(
+            ["/usr/sbin/chpasswd"],
+            check=False,
+            input_text=f"{RECOVERY_USER}:{password}\n",
+        )
         if result.returncode != 0:
             raise BuildError(
                 "Could not set the recovery account password: "
