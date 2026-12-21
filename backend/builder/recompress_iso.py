@@ -530,6 +530,16 @@ class RecompressIsoBuilder:
             f"{self.staging_dir}"
         )
 
+    def find_uefi_bootloader(self):
+        """Locate EFI/BOOT/BOOTX64.EFI case-insensitively inside staging_dir."""
+        efi_dir = self.staging_dir / "EFI"
+        if not efi_dir.is_dir():
+            return None
+        for path in efi_dir.rglob("*"):
+            if path.is_file() and path.relative_to(self.staging_dir).as_posix().lower() == "efi/boot/bootx64.efi":
+                return path
+        return None
+
     def copy_iso_boot_files(self):
         self.progress(
             76,
@@ -550,21 +560,30 @@ class RecompressIsoBuilder:
                 "Original ISO extraction is missing its casper directory."
             )
 
+        is_focal = getattr(self.config, "is_focal", False)
         source_initrd = source_casper / "initrd"
-        self.primary_casper_layer = "casper/truwipe.squashfs"
-        self.casper_layer_paths = [self.primary_casper_layer]
+        if is_focal:
+            self.primary_casper_layer = "casper/filesystem.squashfs"
+            self.casper_layer_paths = [self.primary_casper_layer]
+            for name in ("vmlinuz", "initrd"):
+                source = source_casper / name
+                if source.is_file():
+                    shutil.copy2(source, casper / name)
+        else:
+            self.primary_casper_layer = "casper/truwipe.squashfs"
+            self.casper_layer_paths = [self.primary_casper_layer]
 
-        for name in ("vmlinuz",):
-            source = source_casper / name
-            if source.is_file():
-                shutil.copy2(source, casper / name)
+            for name in ("vmlinuz",):
+                source = source_casper / name
+                if source.is_file():
+                    shutil.copy2(source, casper / name)
 
-        if not source_initrd.is_file():
-            raise BuildError(f"Original Casper initrd is missing: {source_initrd}")
-        self.rewrite_initrd_for_single_layer(
-            source_initrd,
-            casper / "initrd",
-        )
+            if not source_initrd.is_file():
+                raise BuildError(f"Original Casper initrd is missing: {source_initrd}")
+            self.rewrite_initrd_for_single_layer(
+                source_initrd,
+                casper / "initrd",
+            )
 
         for layer_path in self.casper_layer_paths:
             if layer_path == self.primary_casper_layer:
@@ -598,17 +617,31 @@ class RecompressIsoBuilder:
         if not (casper / "vmlinuz").is_file() or not (casper / "initrd").is_file():
             raise BuildError("Original kernel or initrd is missing.")
 
-        required_paths = [
-            self.staging_dir / "boot/grub/i386-pc/eltorito.img",
-            self.staging_dir / "EFI/boot/bootx64.efi",
-        ]
+        if is_focal:
+            bios_candidates = [
+                self.staging_dir / "isolinux/isolinux.bin",
+                self.staging_dir / "boot/grub/i386-pc/eltorito.img",
+            ]
+            if not any(path.exists() for path in bios_candidates):
+                raise BuildError(
+                    "Required Focal BIOS boot loader is missing (expected isolinux/isolinux.bin or boot/grub/i386-pc/eltorito.img)."
+                )
+            if self.find_uefi_bootloader() is None:
+                raise BuildError(
+                    "Required source ISO UEFI boot metadata is missing: EFI/BOOT/BOOTX64.EFI"
+                )
+        else:
+            required_paths = [
+                self.staging_dir / "boot/grub/i386-pc/eltorito.img",
+                self.staging_dir / "EFI/boot/bootx64.efi",
+            ]
 
-        missing = [str(path) for path in required_paths if not path.exists()]
-        if missing:
-            raise BuildError(
-                "Required source ISO boot metadata is missing: "
-                + ", ".join(missing)
-            )
+            missing = [str(path) for path in required_paths if not path.exists()]
+            if missing:
+                raise BuildError(
+                    "Required source ISO boot metadata is missing: "
+                    + ", ".join(missing)
+                )
 
         self.log(
             "Original BIOS/UEFI boot files and the single-layer Casper boot configuration are staged."
@@ -1032,6 +1065,16 @@ class RecompressIsoBuilder:
     def verify_casper_layers(self):
         """Verify every initrd-referenced layer is present and readable."""
 
+        if getattr(self.config, "is_focal", False):
+            layer = self.staging_dir / self.primary_casper_layer
+            if not layer.is_file():
+                raise BuildError(
+                    f"Focal Casper SquashFS layer is missing: {self.primary_casper_layer}"
+                )
+            self.verify_squashfs(layer)
+            self.log("Focal single-layer casper/filesystem.squashfs verified.")
+            return
+
         initrd = self.staging_dir / "casper/initrd"
         primary_layer, layer_paths = self.read_casper_layer_paths(initrd)
         if primary_layer != self.primary_casper_layer:
@@ -1416,12 +1459,26 @@ class RecompressIsoBuilder:
         grub_config = self.staging_dir / "boot/grub/grub.cfg"
         kernel = self.staging_dir / "casper/vmlinuz"
         initrd = self.staging_dir / "casper/initrd"
+        is_focal = getattr(self.config, "is_focal", False)
         bios_loader = (
             self.staging_dir / "boot/grub/i386-pc/eltorito.img"
         )
-        uefi_loader = self.staging_dir / "EFI/boot/bootx64.efi"
-        required = (grub_config, kernel, initrd, bios_loader, uefi_loader)
+        isolinux_loader = self.staging_dir / "isolinux/isolinux.bin"
+        uefi_loader = (
+            self.find_uefi_bootloader()
+            if is_focal
+            else self.staging_dir / "EFI/boot/bootx64.efi"
+        )
+        required = (
+            (grub_config, kernel, initrd)
+            if is_focal
+            else (grub_config, kernel, initrd, bios_loader, uefi_loader)
+        )
         missing = [str(path) for path in required if not path.is_file()]
+        if is_focal and uefi_loader is None:
+            missing.append(str(self.staging_dir / "EFI/BOOT/BOOTX64.EFI"))
+        if is_focal and not (bios_loader.is_file() or isolinux_loader.is_file()):
+            missing.append(str(isolinux_loader))
         if missing:
             raise BuildError(
                 "Staged BIOS/UEFI boot files are missing: "
@@ -1753,19 +1810,21 @@ class RecompressIsoBuilder:
             filtered.append(argument)
             index += 1
 
-        required = [
-            "-b",
-            "-e",
-            "-c",
-            "-append_partition",
-            "--grub2-mbr",
-        ]
+        is_focal = getattr(self.config, "is_focal", False)
+        required = (
+            ["-b", "-e", "-c"]
+            if is_focal
+            else ["-b", "-e", "-c", "-append_partition", "--grub2-mbr"]
+        )
 
         for option in required:
             if option not in filtered:
                 raise BuildError(
                     f"Original ISO boot metadata is incomplete: {option}"
                 )
+
+        if is_focal:
+            return filtered
 
         try:
             bios_position = filtered.index("-b")
@@ -1878,12 +1937,12 @@ class RecompressIsoBuilder:
                         ) from error
 
             # Both BIOS and UEFI boot entries must exist.
-            required_boot_options = [
-                "-b",
-                "-e",
-                "-append_partition",
-                "--grub2-mbr",
-            ]
+            is_focal = getattr(self.config, "is_focal", False)
+            required_boot_options = (
+                ["-b", "-e"]
+                if is_focal
+                else ["-b", "-e", "-append_partition", "--grub2-mbr"]
+            )
 
             missing_options = [
                 option
@@ -1899,105 +1958,106 @@ class RecompressIsoBuilder:
 
             self.verify_iso_grub_configuration(temporary_output)
 
-            def option_value(option):
-                try:
-                    position = verified_arguments.index(option)
-                    return verified_arguments[position + 1]
-                except (ValueError, IndexError) as error:
-                    raise BuildError(
-                        f"Generated ISO boot report has no value for {option}."
-                    ) from error
+            if not is_focal:
+                def option_value(option):
+                    try:
+                        position = verified_arguments.index(option)
+                        return verified_arguments[position + 1]
+                    except (ValueError, IndexError) as error:
+                        raise BuildError(
+                            f"Generated ISO boot report has no value for {option}."
+                        ) from error
 
-            bios_path = option_value("-b")
-            efi_path = option_value("-e")
-            append_position = verified_arguments.index("-append_partition")
-            if (
-                bios_path != "/boot/grub/i386-pc/eltorito.img"
-                or not (self.staging_dir / bios_path.lstrip("/")).is_file()
-                or not efi_path.startswith("--interval:appended_partition_2")
-                or len(verified_arguments) <= append_position + 3
-                or verified_arguments[append_position + 1] != "2"
-            ):
-                raise BuildError(
-                    "Generated ISO BIOS/UEFI entries do not reference the "
-                    "staged BIOS image and appended EFI partition 2."
-                )
-
-            with tempfile.TemporaryDirectory(
-                prefix=".iso-boot-image-check-",
-                dir=self.build_output,
-            ) as boot_images_dir:
-                run_command(
-                    [
-                        "xorriso",
-                        "-osirrox",
-                        "on",
-                        "-indev",
-                        str(temporary_output),
-                        "-extract_boot_images",
-                        boot_images_dir,
-                    ],
-                    logger=self.logger,
-                )
-
-                extracted = Path(boot_images_dir)
-                bios_image = extracted / "eltorito_img1_bios.img"
-                efi_partition = extracted / "gpt_part2_efi.img"
-                efi_boot_image = extracted / "eltorito_img2_uefi.img"
-                required_images = (
-                    bios_image,
-                    efi_partition,
-                    efi_boot_image,
-                    extracted / "mbr_code_grub2.img",
-                )
-                missing_images = [
-                    str(image.name)
-                    for image in required_images
-                    if not image.is_file() or image.stat().st_size == 0
-                ]
-                if missing_images:
-                    raise BuildError(
-                        "xorriso could not extract valid BIOS/UEFI boot data: "
-                        + ", ".join(missing_images)
-                    )
-
+                bios_path = option_value("-b")
+                efi_path = option_value("-e")
+                append_position = verified_arguments.index("-append_partition")
                 if (
-                    hashlib.sha256(efi_partition.read_bytes()).digest()
-                    != hashlib.sha256(efi_boot_image.read_bytes()).digest()
+                    bios_path != "/boot/grub/i386-pc/eltorito.img"
+                    or not (self.staging_dir / bios_path.lstrip("/")).is_file()
+                    or not efi_path.startswith("--interval:appended_partition_2")
+                    or len(verified_arguments) <= append_position + 3
+                    or verified_arguments[append_position + 1] != "2"
                 ):
                     raise BuildError(
-                        "The UEFI El Torito image does not match appended GPT "
-                        "partition 2."
+                        "Generated ISO BIOS/UEFI entries do not reference the "
+                        "staged BIOS image and appended EFI partition 2."
                     )
 
-                efi_files = run_command(
-                    [
-                        "grub-fstest",
-                        str(efi_partition),
-                        "ls",
-                        "/EFI/BOOT",
-                    ],
-                    logger=self.logger,
-                )
-                efi_file_names = {
-                    name.lower()
-                    for name in efi_files.stdout.split()
-                }
-                if not {"bootx64.efi", "grubx64.efi"}.issubset(efi_file_names):
-                    raise BuildError(
-                        "The appended UEFI FAT image is missing BOOTX64.EFI "
-                        "or GRUBX64.EFI."
+                with tempfile.TemporaryDirectory(
+                    prefix=".iso-boot-image-check-",
+                    dir=self.build_output,
+                ) as boot_images_dir:
+                    run_command(
+                        [
+                            "xorriso",
+                            "-osirrox",
+                            "on",
+                            "-indev",
+                            str(temporary_output),
+                            "-extract_boot_images",
+                            boot_images_dir,
+                        ],
+                        logger=self.logger,
                     )
 
-                fat_check = run_command(
-                    ["fsck.fat", "-n", str(efi_partition)],
-                    logger=self.logger,
-                    check=False,
-                )
-                if fat_check.returncode != 0:
-                    raise BuildError(
-                        "The appended UEFI FAT image failed fsck.fat validation."
+                    extracted = Path(boot_images_dir)
+                    bios_image = extracted / "eltorito_img1_bios.img"
+                    efi_partition = extracted / "gpt_part2_efi.img"
+                    efi_boot_image = extracted / "eltorito_img2_uefi.img"
+                    required_images = (
+                        bios_image,
+                        efi_partition,
+                        efi_boot_image,
+                        extracted / "mbr_code_grub2.img",
                     )
+                    missing_images = [
+                        str(image.name)
+                        for image in required_images
+                        if not image.is_file() or image.stat().st_size == 0
+                    ]
+                    if missing_images:
+                        raise BuildError(
+                            "xorriso could not extract valid BIOS/UEFI boot data: "
+                            + ", ".join(missing_images)
+                        )
+
+                    if (
+                        hashlib.sha256(efi_partition.read_bytes()).digest()
+                        != hashlib.sha256(efi_boot_image.read_bytes()).digest()
+                    ):
+                        raise BuildError(
+                            "The UEFI El Torito image does not match appended GPT "
+                            "partition 2."
+                        )
+
+                    efi_files = run_command(
+                        [
+                            "grub-fstest",
+                            str(efi_partition),
+                            "ls",
+                            "/EFI/BOOT",
+                        ],
+                        logger=self.logger,
+                    )
+                    efi_file_names = {
+                        name.lower()
+                        for name in efi_files.stdout.split()
+                    }
+                    if not {"bootx64.efi", "grubx64.efi"}.issubset(efi_file_names):
+                        raise BuildError(
+                            "The appended UEFI FAT image is missing BOOTX64.EFI "
+                            "or GRUBX64.EFI."
+                        )
+
+                    fat_check = run_command(
+                        ["fsck.fat", "-n", str(efi_partition)],
+                        logger=self.logger,
+                        check=False,
+                    )
+                    if fat_check.returncode != 0:
+                        raise BuildError(
+                            "The appended UEFI FAT image failed fsck.fat validation."
+                        )
 
             self.log(
                 "Generated ISO BIOS image path, GRUB2 MBR, appended EFI "

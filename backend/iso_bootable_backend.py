@@ -586,7 +586,7 @@ class IsoBootableWindow(QMainWindow, Ui_MainWindow):
         default_dir = PROJECT_ROOT / "iso_build" / "24-noble" / "iso"
         file_path, _ = QFileDialog.getOpenFileName(
             self,
-            "Select Ubuntu 24.04.4 Desktop ISO",
+            "Select Ubuntu 24.04.4 or 20.04 Desktop ISO",
             str(default_dir),
             "ISO Files (*.iso)",
         )
@@ -598,6 +598,11 @@ class IsoBootableWindow(QMainWindow, Ui_MainWindow):
                 return
             self.selected_custom_iso = str(path)
             self.customIsoPath.setText(str(path))
+            if path.name.lower().startswith("ubuntu-20.04"):
+                self.selected_os_version = "20.04 LTS"
+            else:
+                self.selected_os_version = "24.04.4 LTS"
+            self.customOsVersion.setText(self.selected_os_version)
 
     def browse_truwipe_build(self):
         if self.custom_build_running:
@@ -634,8 +639,9 @@ class IsoBootableWindow(QMainWindow, Ui_MainWindow):
         source_iso = Path(source_text) if source_text else None
         output_dir = PROJECT_ROOT / "output"
 
+        iso_tag = "20.04" if (source_iso and source_iso.name.lower().startswith("ubuntu-20.04")) else "24.04.4"
         default_output = (
-            output_dir / "TruWipe-Ubuntu-24.04.4-amd64-bootfix.iso"
+            output_dir / f"TruWipe-Ubuntu-{iso_tag}-amd64-bootfix.iso"
         )
 
         file_path, _ = QFileDialog.getSaveFileName(
@@ -910,15 +916,20 @@ class IsoBootableWindow(QMainWindow, Ui_MainWindow):
 
         # Strict target compatibility check. Do not let an incompatible release
         # proceed merely because of an editable or misleading filename.
-        expected_name = "ubuntu-24.04.4-desktop-amd64.iso"
-        if iso.name.lower() != expected_name:
+        iso_name = iso.name.lower()
+        is_noble = iso_name == "ubuntu-24.04.4-desktop-amd64.iso"
+        is_focal = iso_name.startswith("ubuntu-20.04") and iso_name.endswith("-desktop-amd64.iso")
+        if not (is_noble or is_focal):
             QMessageBox.warning(
                 self,
                 "Unsupported Ubuntu ISO",
-                "This builder supports only Ubuntu 24.04.4 Desktop AMD64.\n\n"
-                f"Expected file: {expected_name}\nSelected file: {iso.name}",
+                "This builder supports Ubuntu 24.04.4 or Ubuntu 20.04 Desktop AMD64.\n\n"
+                f"Selected file: {iso.name}",
             )
             return
+
+        self.selected_os_version = "20.04 LTS" if is_focal else "24.04.4 LTS"
+        self.customOsVersion.setText(self.selected_os_version)
 
         try:
             inspection = subprocess.run(
@@ -928,20 +939,30 @@ class IsoBootableWindow(QMainWindow, Ui_MainWindow):
                 timeout=180,
             )
             listing = (inspection.stdout or "") + "\n" + (inspection.stderr or "")
-            required_layers = (
-                "minimal.squashfs",
-                "minimal.standard.squashfs",
-                "minimal.standard.live.squashfs",
-            )
-            missing_layers = [name for name in required_layers if name not in listing]
-            if inspection.returncode != 0 or missing_layers:
-                QMessageBox.warning(
-                    self,
-                    "Incompatible Ubuntu ISO",
-                    "The selected ISO is not a compatible Ubuntu 24.04.4 Desktop AMD64 layered ISO.\n\n"
-                    + (f"Missing Casper layers: {', '.join(missing_layers)}" if missing_layers else "Could not inspect the ISO with xorriso."),
+            if is_focal:
+                if inspection.returncode != 0 or "filesystem.squashfs" not in listing:
+                    QMessageBox.warning(
+                        self,
+                        "Incompatible Ubuntu ISO",
+                        "The selected ISO is not a compatible Ubuntu 20.04 Desktop AMD64 classic Casper ISO "
+                        "(missing casper/filesystem.squashfs).",
+                    )
+                    return
+            else:
+                required_layers = (
+                    "minimal.squashfs",
+                    "minimal.standard.squashfs",
+                    "minimal.standard.live.squashfs",
                 )
-                return
+                missing_layers = [name for name in required_layers if name not in listing]
+                if inspection.returncode != 0 or missing_layers:
+                    QMessageBox.warning(
+                        self,
+                        "Incompatible Ubuntu ISO",
+                        "The selected ISO is not a compatible Ubuntu 24.04.4 Desktop AMD64 layered ISO.\n\n"
+                        + (f"Missing Casper layers: {', '.join(missing_layers)}" if missing_layers else "Could not inspect the ISO with xorriso."),
+                    )
+                    return
         except (OSError, subprocess.TimeoutExpired) as error:
             QMessageBox.critical(self, "ISO Validation Failed", f"Could not inspect the source ISO:\n{error}")
             return

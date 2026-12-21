@@ -27,6 +27,12 @@ XORG_PACKAGES = [
     "libqt6opengl6t64",
 ]
 
+
+def xorg_packages_for_config(config):
+    if getattr(config, "is_focal", False):
+        return [pkg for pkg in XORG_PACKAGES if pkg != "libqt6opengl6t64"]
+    return list(XORG_PACKAGES)
+
 STORAGE_PACKAGES = [
     "nvme-cli",
     "smartmontools",
@@ -395,7 +401,7 @@ class XorgNuitkaBuilder:
     def install_packages(self, compositor):
         self.progress(50, "Installing Xorg and kiosk packages...")
 
-        packages = XORG_PACKAGES + [compositor]
+        packages = xorg_packages_for_config(self.config) + [compositor]
 
         self.run_chroot(
             [
@@ -403,6 +409,7 @@ class XorgNuitkaBuilder:
                 "--download-only",
                 "install",
                 "--no-install-recommends",
+                "--no-upgrade",
                 "-y",
             ] + packages,
             share_network=True,
@@ -414,6 +421,7 @@ class XorgNuitkaBuilder:
                 "--no-download",
                 "install",
                 "--no-install-recommends",
+                "--no-upgrade",
                 "-y",
             ] + packages
         )
@@ -426,6 +434,7 @@ class XorgNuitkaBuilder:
                 "--download-only",
                 "install",
                 "--no-install-recommends",
+                "--no-upgrade",
                 "-y",
             ] + STORAGE_PACKAGES,
             share_network=True,
@@ -437,6 +446,7 @@ class XorgNuitkaBuilder:
                 "--no-download",
                 "install",
                 "--no-install-recommends",
+                "--no-upgrade",
                 "-y",
             ] + STORAGE_PACKAGES
         )
@@ -532,7 +542,10 @@ class XorgNuitkaBuilder:
             )
         elf_candidates = [executable, *expected_plugins]
 
+        is_focal = getattr(self.config, "is_focal", False)
         for candidate in sorted(self.truwipe_destination.rglob("*.so")):
+            if is_focal and "egldeviceintegrations" in candidate.parts:
+                continue
             elf_candidates.append(candidate)
 
         library_paths = [

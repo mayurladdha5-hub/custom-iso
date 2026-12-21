@@ -19,6 +19,9 @@
 
 set -euo pipefail
 
+echo "Legacy integration phase is disabled: it contains unapproved APT operations." >&2
+exit 78
+
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NOBLE_ROOT="$PROJECT_ROOT/24-noble"
 CHROOT_DIR="$NOBLE_ROOT/edit-chroot"

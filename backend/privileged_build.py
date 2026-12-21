@@ -44,6 +44,7 @@ def parse_arguments():
     )
 
     parser.add_argument("--cancel-file")
+    parser.add_argument("--os-version", default="24.04.4 LTS")
     parser.add_argument("--aggressive-debloat", action="store_true")
 
     return parser.parse_args()
@@ -76,6 +77,7 @@ def main():
         project_root=Path(args.project_root),
         workspace=Path(args.workspace),
         aggressive_debloat=True,
+        os_version=args.os_version,
     )
 
     def report_progress(value, message):

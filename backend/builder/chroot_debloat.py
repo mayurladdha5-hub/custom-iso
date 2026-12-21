@@ -32,10 +32,13 @@ REMOVE_EXACT = {
     "snapd",
     "flatpak",
     "ubuntu-pro-client",
+    "ubuntu-advantage-tools",
     "apport",
     "whoopsie",
     "popularity-contest",
     "ubuntu-report",
+    "update-manager-core",
+    "python3-update-manager",
     "cloud-init",
     "cups",
     "cups-daemon",
@@ -983,6 +986,7 @@ class ChrootDebloatBuilder:
                     "-s",
                     "purge",
                     "--autoremove",
+                    "--no-upgrade",
                     "-y",
                     "--",
                     *selected,
@@ -1197,6 +1201,37 @@ class ChrootDebloatBuilder:
             "was started; start a new build and review a stable plan."
         )
 
+    def patch_focal_whoopsie_postrm(self):
+        """Safely patch Focal's whoopsie.postrm so missing whoopsie-id does not fail purge."""
+        if not getattr(self.config, "is_focal", False):
+            return False
+
+        postrm_path = self.chroot_dir / "var/lib/dpkg/info/whoopsie.postrm"
+        if not postrm_path.is_file() or postrm_path.is_symlink():
+            self.log(
+                f"Focal whoopsie.postrm not found or is a symlink; skipping patch: {postrm_path}"
+            )
+            return False
+
+        old_cmd = "rm /var/lib/whoopsie/whoopsie-id >/dev/null"
+        new_cmd = "rm -f /var/lib/whoopsie/whoopsie-id >/dev/null"
+        content = postrm_path.read_text(encoding="utf-8", errors="replace")
+
+        if new_cmd in content:
+            self.log("Focal whoopsie.postrm already patched.")
+            return False
+
+        if content.count(old_cmd) != 1:
+            self.log(
+                "WARNING: Focal whoopsie.postrm contents differ unexpectedly; "
+                "refusing to overwrite."
+            )
+            return False
+
+        postrm_path.write_text(content.replace(old_cmd, new_cmd, 1), encoding="utf-8")
+        self.log("Patched Focal whoopsie.postrm to use rm -f for whoopsie-id.")
+        return True
+
     def purge_unwanted_packages(self):
         self.require_debloat_approval()
         self.progress(25, "Revalidating the approved APT transaction...")
@@ -1263,6 +1298,7 @@ class ChrootDebloatBuilder:
             )
         self._transaction_started = True
         try:
+            self.patch_focal_whoopsie_postrm()
             self.run_chroot(
                 [
                     "dpkg",
@@ -1489,7 +1525,8 @@ class ChrootDebloatBuilder:
             package for package in installed_names
             if fnmatch.fnmatchcase(package, "linux-modules-extra-[0-9]*")
         }
-        if not versioned_images or not versioned_modules or not versioned_extra:
+        is_focal = getattr(self.config, "is_focal", False)
+        if not versioned_images or not versioned_modules or (not is_focal and not versioned_extra):
             raise BuildError(
                 "Versioned kernel image, modules, and modules-extra packages "
                 "must all remain installed."
@@ -1503,12 +1540,10 @@ class ChrootDebloatBuilder:
         extra_package_versions = {
             package.removeprefix("linux-modules-extra-") for package in versioned_extra
         }
-        if not (
-            image_versions
-            & module_package_versions
-            & extra_package_versions
-            & module_versions
-        ):
+        matched_versions = image_versions & module_package_versions & module_versions
+        if not is_focal or extra_package_versions:
+            matched_versions = matched_versions & extra_package_versions
+        if not matched_versions:
             raise BuildError(
                 "Installed versioned kernel image/modules packages do not match "
                 "a directory under /lib/modules."
@@ -1556,7 +1591,7 @@ class ChrootDebloatBuilder:
             "libudisks2-0",
             "usbutils",
             "util-linux",
-            "polkitd",
+            "policykit-1" if is_focal else "polkitd",
         }
         missing_packages = sorted(required_packages - installed_names)
         if missing_packages:
@@ -1591,13 +1626,13 @@ class ChrootDebloatBuilder:
     def verify_phase3_dependencies(self):
         """Check only the GUI/kiosk packages installed during Phase 3."""
 
-        from backend.builder.xorg_nuitka import STORAGE_PACKAGES, XORG_PACKAGES
+        from backend.builder.xorg_nuitka import STORAGE_PACKAGES, xorg_packages_for_config
 
         installed = self.get_installed_packages()
         installed_names = {
             self.package_name(package) for package in installed
         }
-        required_packages = set(XORG_PACKAGES + STORAGE_PACKAGES)
+        required_packages = set(xorg_packages_for_config(self.config) + STORAGE_PACKAGES)
         missing_packages = sorted(required_packages - installed_names)
         if missing_packages:
             raise BuildError(
@@ -1629,6 +1664,12 @@ class ChrootDebloatBuilder:
                 "Phase 3 kiosk executables are missing: "
                 + ", ".join(missing_paths)
             )
+
+        if getattr(self.config, "is_focal", False):
+            self.log(
+                "Phase 3 Xorg, Openbox, storage and kiosk package checks passed (Focal)."
+            )
+            return
 
         qt_package = self.run_chroot(
             ["dpkg-query", "-L", "libqt6opengl6t64"],
@@ -1674,7 +1715,6 @@ class ChrootDebloatBuilder:
         self.progress(2, "Preparing Ubuntu chroot...")
 
         try:
-            self.update_package_lists()
             installed = self.get_installed_packages()
             self.verify_kernel_and_firmware(installed)
             self.mark_protected_packages_manual(installed)

@@ -462,7 +462,9 @@ class IsoBuilder:
         removed_or_changed = sorted(
             package
             for package, expected_entry in phase2_inventory.items()
-            if phase3_inventory.get(package) != expected_entry
+            if package not in phase3_inventory
+            or phase3_inventory[package].get("architecture")
+            != expected_entry.get("architecture")
         )
         if removed_or_changed:
             verifier.mark_workspace_failed(

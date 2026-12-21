@@ -23,6 +23,9 @@
 
 set -euo pipefail
 
+echo "Legacy ISO build phases are disabled. Use the gated Python build workflow." >&2
+exit 78
+
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NOBLE_ROOT="$PROJECT_ROOT/24-noble"
 CHROOT_DIR="$NOBLE_ROOT/edit-chroot"

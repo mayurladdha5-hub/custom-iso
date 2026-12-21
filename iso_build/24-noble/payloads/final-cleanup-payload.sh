@@ -5,6 +5,9 @@
 # special filesystems are unmounted. Do not run this directly on your host.
 
 set -euo pipefail
+
+echo "Legacy final-cleanup payload is disabled outside the gated Python workflow." >&2
+exit 78
 export LC_ALL=C
 
 echo "[chroot] ---- Phase 5: Final cleanup payload starting ----"

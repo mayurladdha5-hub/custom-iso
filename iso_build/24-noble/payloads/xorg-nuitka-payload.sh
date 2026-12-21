@@ -8,6 +8,9 @@
 
 set -euo pipefail
 
+echo "Legacy integration payload is disabled because it performs package-manager transactions." >&2
+exit 78
+
 export DEBIAN_FRONTEND=noninteractive
 export LC_ALL=C
 

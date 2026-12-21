@@ -20,6 +20,9 @@
 
 set -euo pipefail
 
+echo "Legacy APT purge phase is disabled: it does not enforce the Python safety gates." >&2
+exit 78
+
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NOBLE_ROOT="$PROJECT_ROOT/24-noble"
 CHROOT_DIR="$NOBLE_ROOT/edit-chroot"

@@ -261,25 +261,48 @@ class ExtractMountBuilder:
 
             self.progress(12, "Checking Ubuntu filesystem layers...")
 
-            for layer_name in SQUASHFS_LAYERS:
-                layer_path = casper_dir / layer_name
-
-                if not layer_path.is_file():
+            if getattr(self.config, "is_focal", False):
+                squashfs_path = casper_dir / "filesystem.squashfs"
+                if not squashfs_path.is_file():
                     raise BuildError(
-                        f"Ubuntu layer not found: {layer_path}"
+                        f"Ubuntu 20.04 classic Casper SquashFS not found: {squashfs_path}"
                     )
 
-            self.progress(20, "Extracting ISO contents...")
-            self.extract_iso_files()
+                self.progress(20, "Extracting ISO contents...")
+                self.extract_iso_files()
 
-            self.progress(35, "Mounting Ubuntu filesystem layers...")
-            mounted_layers = self.mount_squashfs_layers(casper_dir)
+                self.progress(50, "Extracting classic Casper filesystem.squashfs...")
+                run_command(
+                    [
+                        "unsquashfs",
+                        "-f",
+                        "-no-progress",
+                        "-d",
+                        str(self.chroot_dir),
+                        str(squashfs_path),
+                    ],
+                    logger=self.logger,
+                )
+            else:
+                for layer_name in SQUASHFS_LAYERS:
+                    layer_path = casper_dir / layer_name
 
-            self.progress(50, "Merging Ubuntu filesystem layers...")
-            self.mount_overlay(mounted_layers)
+                    if not layer_path.is_file():
+                        raise BuildError(
+                            f"Ubuntu layer not found: {layer_path}"
+                        )
 
-            self.progress(65, "Copying merged Ubuntu filesystem...")
-            self.copy_merged_rootfs()
+                self.progress(20, "Extracting ISO contents...")
+                self.extract_iso_files()
+
+                self.progress(35, "Mounting Ubuntu filesystem layers...")
+                mounted_layers = self.mount_squashfs_layers(casper_dir)
+
+                self.progress(50, "Merging Ubuntu filesystem layers...")
+                self.mount_overlay(mounted_layers)
+
+                self.progress(65, "Copying merged Ubuntu filesystem...")
+                self.copy_merged_rootfs()
 
             self.progress(85, "Verifying extracted filesystem...")
 

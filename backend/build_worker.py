@@ -52,6 +52,7 @@ class BuildWorker(QThread):
             truwipe_build=Path(truwipe_build),
             output_iso=Path(output_iso),
             aggressive_debloat=True if aggressive_debloat is None else bool(aggressive_debloat or True),
+            os_version=os_version,
             project_root=Path(__file__).resolve().parent.parent,
             workspace=self.workspace_path,
         )
@@ -176,6 +177,8 @@ class BuildWorker(QThread):
                 str(self.workspace_path),
                 "--cancel-file",
                 str(self.cancel_file),
+                "--os-version",
+                str(self.os_version),
             ]
             if self.config.aggressive_debloat:
                 command.append("--aggressive-debloat")
